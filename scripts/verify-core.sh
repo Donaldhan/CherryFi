@@ -1,0 +1,145 @@
+#!/usr/bin/env bash
+# =====================================================================
+# 核心资金链路端到端验证
+# 覆盖：入金 -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放 -> 内部转账
+#       -> 出金成功/失败 -> 卡授权/清算/退款 -> 对账差异
+# 依赖：应用已启动（默认 http://localhost:8080），curl、python3
+# =====================================================================
+set -uo pipefail
+
+BASE="${BASE:-http://localhost:8080/api/v1}"
+RUN="$(date +%s)"
+PASS=0
+FAIL=0
+
+for bin in curl python3; do
+  command -v "$bin" >/dev/null 2>&1 || { echo "缺少依赖: $bin"; exit 1; }
+done
+
+http() {
+  local method="$1" path="$2" body="${3:-}"
+  if [ -n "$body" ]; then
+    curl -sS -m 15 -X "$method" "$BASE$path" -H 'Content-Type: application/json' -d "$body"
+  else
+    curl -sS -m 15 -X "$method" "$BASE$path"
+  fi
+}
+
+jget() {
+  python3 -c 'import sys,json; d=json.load(sys.stdin); print(d[sys.argv[1]])' "$1"
+}
+
+bal() {
+  http GET "/accounts/$1/balances/$2" | python3 -c '
+import sys, json, decimal
+d = json.load(sys.stdin, parse_float=decimal.Decimal)
+print(format(decimal.Decimal(str(d[sys.argv[1]])).normalize(), "f"))
+' "$3"
+}
+
+assert_eq() {
+  local label="$1" actual="$2" expected="$3"
+  if [ "$actual" = "$expected" ]; then
+    PASS=$((PASS + 1))
+    echo "  PASS  $label = $actual"
+  else
+    FAIL=$((FAIL + 1))
+    echo "  FAIL  $label: expected [$expected], actual [$actual]"
+  fi
+}
+
+echo "== 0. 健康检查 =="
+HEALTH="$(curl -sS -m 5 "${BASE%/api/v1}/actuator/health" || true)"
+echo "  $HEALTH"
+echo "$HEALTH" | grep -q '"UP"' || { echo "应用未启动，终止"; exit 1; }
+
+echo "== 1. 创建账户 =="
+ACC_A="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1001,\"accountType\":\"FUNDING\",\"legalEntityId\":1,\"assetIds\":[1]}" | jget id)"
+ACC_B="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1002,\"accountType\":\"FUNDING\",\"legalEntityId\":1,\"assetIds\":[1]}" | jget id)"
+echo "  accountA=$ACC_A accountB=$ACC_B"
+assert_eq "初始总余额" "$(bal "$ACC_A" 1 total_balance)" "0"
+
+echo "== 2. 法币入金 1000 USD =="
+DEP="$(http POST /payments/deposits "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"amount\":\"1000\",\"channelCode\":\"ACH_INBOUND\",\"idempotencyKey\":\"VERIFY-DEP-$RUN\"}")"
+DEP_NO="$(echo "$DEP" | jget payment_no)"
+CONFIRM="$(http POST "/payments/$DEP_NO/confirm")"
+LTX="$(echo "$CONFIRM" | jget ledgerTransactionNo)"
+assert_eq "入金后可用余额" "$(bal "$ACC_A" 1 available_balance)" "1000"
+assert_eq "入金订单状态" "$(echo "$CONFIRM" | jget status)" "SUCCEEDED"
+assert_eq "入金账务交易状态" "$(http GET "/ledger/transactions/$LTX" | jget transaction_status)" "POSTED"
+
+echo "== 3. 冻结 200 -> 部分扣款 95 -> 释放 105 =="
+HOLD="$(http POST /funds/holds "{\"accountId\":$ACC_A,\"assetId\":1,\"businessType\":\"VERIFY_HOLD\",\"businessNo\":\"VH-$RUN\",\"amount\":\"200\",\"idempotencyKey\":\"VERIFY-HOLD-$RUN\"}")"
+HOLD_NO="$(echo "$HOLD" | jget holdNo)"
+assert_eq "冻结后可用" "$(bal "$ACC_A" 1 available_balance)" "800"
+assert_eq "冻结后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "200"
+assert_eq "冻结后总余额" "$(bal "$ACC_A" 1 total_balance)" "1000"
+
+http POST "/funds/holds/$HOLD_NO/commit" "{\"amount\":\"95\",\"idempotencyKey\":\"VERIFY-COMMIT-$RUN\"}" >/dev/null
+assert_eq "部分扣款后总余额" "$(bal "$ACC_A" 1 total_balance)" "905"
+assert_eq "部分扣款后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "105"
+
+http POST "/funds/holds/$HOLD_NO/release" "{\"amount\":\"105\",\"idempotencyKey\":\"VERIFY-RELEASE-$RUN\"}" >/dev/null
+assert_eq "释放后可用" "$(bal "$ACC_A" 1 available_balance)" "905"
+assert_eq "释放后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "0"
+
+echo "== 4. 幂等与超释放保护 =="
+REPLAY="$(http POST /funds/holds "{\"accountId\":$ACC_A,\"assetId\":1,\"businessType\":\"VERIFY_HOLD\",\"businessNo\":\"VH-$RUN\",\"amount\":\"200\",\"idempotencyKey\":\"VERIFY-HOLD-$RUN\"}")"
+assert_eq "重复冻结返回同一冻结单" "$(echo "$REPLAY" | jget holdNo)" "$HOLD_NO"
+assert_eq "重复请求不重复扣减" "$(bal "$ACC_A" 1 available_balance)" "905"
+
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/holds/$HOLD_NO/release" \
+  -H 'Content-Type: application/json' -d "{\"amount\":\"1\",\"idempotencyKey\":\"VERIFY-RELEASE-2-$RUN\"}")"
+assert_eq "超剩余金额释放被拒绝(HTTP)" "$CODE" "400"
+assert_eq "超释放错误码" "$(cat "$TMP_BODY" | jget code)" "HOLD_EXCEEDED"
+rm -f "$TMP_BODY"
+
+echo "== 5. 内部转账 100 =="
+http POST /funds/transfers "{\"fromAccountId\":$ACC_A,\"fromAssetId\":1,\"toAccountId\":$ACC_B,\"toAssetId\":1,\"amount\":\"100\",\"idempotencyKey\":\"VERIFY-TRF-$RUN\"}" >/dev/null
+assert_eq "转出方余额" "$(bal "$ACC_A" 1 total_balance)" "805"
+assert_eq "转入方余额" "$(bal "$ACC_B" 1 total_balance)" "100"
+
+echo "== 6. 出金 150 成功 =="
+WD="$(http POST /payments/withdrawals "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"amount\":\"150\",\"channelCode\":\"WIRE_OUTBOUND\",\"idempotencyKey\":\"VERIFY-WD-$RUN\"}")"
+WD_NO="$(echo "$WD" | jget payment_no)"
+assert_eq "出金冻结后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "150"
+SETTLE="$(http POST "/payments/$WD_NO/settle" '{"success":true}')"
+assert_eq "出金订单状态" "$(echo "$SETTLE" | jget status)" "SUCCEEDED"
+assert_eq "出金成功后余额" "$(bal "$ACC_A" 1 total_balance)" "655"
+assert_eq "出金成功后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "0"
+
+echo "== 7. 出金 50 失败释放 =="
+WD2="$(http POST /payments/withdrawals "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"amount\":\"50\",\"channelCode\":\"WIRE_OUTBOUND\",\"idempotencyKey\":\"VERIFY-WD-FAIL-$RUN\"}")"
+WD2_NO="$(echo "$WD2" | jget payment_no)"
+http POST "/payments/$WD2_NO/settle" '{"success":false}' >/dev/null
+assert_eq "失败出金后余额不变" "$(bal "$ACC_A" 1 total_balance)" "655"
+assert_eq "失败出金后冻结额归零" "$(bal "$ACC_A" 1 frozen_balance)" "0"
+
+echo "== 8. 卡授权 50 -> 清算 45 -> 退款 10 =="
+CACC="$(http POST /cards/accounts "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"legalEntityId\":1}" | jget id)"
+CARD="$(http POST /cards "{\"cardAccountId\":$CACC,\"productId\":1}")"
+CARD_NO="$(echo "$CARD" | jget card_no)"
+AUTH="$(http POST /cards/authorizations "{\"processorCode\":\"PROC1\",\"processorTransactionId\":\"PTX-$RUN\",\"cardNo\":\"$CARD_NO\",\"amount\":\"50\",\"merchantName\":\"Verify Coffee\",\"mcc\":\"5812\"}")"
+AUTH_NO="$(echo "$AUTH" | jget authorization_no)"
+assert_eq "授权后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "50"
+assert_eq "授权后总余额不变" "$(bal "$ACC_A" 1 total_balance)" "655"
+
+http POST "/cards/authorizations/$AUTH_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR-$RUN\",\"amount\":\"45\",\"releaseRemaining\":true}" >/dev/null
+assert_eq "清算 45 后总余额" "$(bal "$ACC_A" 1 total_balance)" "610"
+assert_eq "清算后剩余冻结释放" "$(bal "$ACC_A" 1 frozen_balance)" "0"
+
+http POST "/cards/authorizations/$AUTH_NO/refunds" "{\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-CARD-REF-$RUN\"}" >/dev/null
+assert_eq "卡退款 10 后总余额" "$(bal "$ACC_A" 1 total_balance)" "620"
+
+echo "== 9. 全量对账 =="
+TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"ALL\",\"legalEntityId\":1,\"businessDate\":\"2026-12-10\"}")"
+TASK_NO="$(echo "$TASK" | jget task_no)"
+RESULT="$(http POST "/reconciliation/tasks/$TASK_NO/run")"
+assert_eq "对账差异数" "$(echo "$RESULT" | jget difference_count)" "0"
+
+echo
+echo "======================================"
+echo " 核心链路验证: PASS=$PASS FAIL=$FAIL"
+echo "======================================"
+[ "$FAIL" -eq 0 ] || exit 1

@@ -1,0 +1,96 @@
+-- =====================================================================
+-- 核心资金一致性不变量校验
+-- 用法: mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.sql
+-- 期望: 所有 violations = 0
+-- =====================================================================
+
+SELECT 'account_balance_equation' AS check_name, COUNT(*) AS violations
+FROM account_balance
+WHERE total_balance <> available_balance + frozen_balance;
+
+SELECT 'negative_balances' AS check_name, COUNT(*) AS violations
+FROM account_balance
+WHERE total_balance < 0 OR available_balance < 0 OR frozen_balance < 0;
+
+SELECT 'hold_amount_bounds' AS check_name, COUNT(*) AS violations
+FROM account_hold
+WHERE consumed_amount < 0
+   OR released_amount < 0
+   OR consumed_amount + released_amount > hold_amount;
+
+SELECT 'ledger_currency_imbalance' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT transaction_id, currency
+    FROM ledger_entry
+    GROUP BY transaction_id, currency
+    HAVING SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END)
+         <> SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END)
+) t;
+
+SELECT 'posted_transaction_without_entry' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT t.id
+    FROM ledger_transaction t
+    LEFT JOIN ledger_entry e ON e.transaction_id = t.id
+    WHERE t.transaction_status = 'POSTED'
+    GROUP BY t.id
+    HAVING COUNT(e.id) = 0
+) t;
+
+SELECT 'entry_without_transaction' AS check_name, COUNT(*) AS violations
+FROM ledger_entry e
+LEFT JOIN ledger_transaction t ON t.id = e.transaction_id
+WHERE t.id IS NULL;
+
+SELECT 'ledger_balance_vs_entry' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT b.ledger_account_id, b.currency, b.network
+    FROM ledger_account_balance b
+    LEFT JOIN (
+        SELECT ledger_account_id, currency, network,
+               SUM(CASE WHEN entry_type = 'DEBIT' THEN amount ELSE 0 END) AS debit_total,
+               SUM(CASE WHEN entry_type = 'CREDIT' THEN amount ELSE 0 END) AS credit_total
+        FROM ledger_entry
+        GROUP BY ledger_account_id, currency, network
+    ) e ON e.ledger_account_id = b.ledger_account_id
+       AND e.currency = b.currency
+       AND e.network = b.network
+    WHERE b.debit_total <> COALESCE(e.debit_total, 0)
+       OR b.credit_total <> COALESCE(e.credit_total, 0)
+) diff;
+
+SELECT 'account_vs_ledger_liability' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT ab.account_id, ab.asset_id
+    FROM account_balance ab
+    JOIN asset_master am ON am.id = ab.asset_id
+    LEFT JOIN (
+        SELECT la.owner_id AS account_id, la.currency, la.network,
+               SUM(CASE WHEN ls.normal_side = 'CREDIT'
+                        THEN lb.credit_total - lb.debit_total
+                        ELSE lb.debit_total - lb.credit_total END) AS ledger_total
+        FROM ledger_account la
+        JOIN ledger_account_balance lb ON lb.ledger_account_id = la.id
+        JOIN ledger_subject ls ON ls.id = la.subject_id
+        WHERE la.owner_type = 'USER' AND la.subject_id IN (2001, 2003)
+        GROUP BY la.owner_id, la.currency, la.network
+    ) l ON l.account_id = CAST(ab.account_id AS CHAR)
+       AND l.currency = am.asset_code
+       AND l.network = am.network
+    WHERE ab.total_balance <> COALESCE(l.ledger_total, 0)
+) diff;
+
+SELECT 'card_authorization_amount_bounds' AS check_name, COUNT(*) AS violations
+FROM card_authorization
+WHERE captured_amount < 0
+   OR refunded_amount < 0
+   OR remaining_hold_amount < 0
+   OR captured_amount + remaining_hold_amount + reversed_amount > authorized_amount + 0.000000000000000001;
+
+SELECT 'payment_refund_bounds' AS check_name, COUNT(*) AS violations
+FROM payment_order
+WHERE refunded_amount > payment_amount;
+
+SELECT 'settlement_negative_amounts' AS check_name, COUNT(*) AS violations
+FROM settlement_order
+WHERE amount <= 0 OR fee_amount < 0;

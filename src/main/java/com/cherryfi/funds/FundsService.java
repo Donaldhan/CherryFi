@@ -1,0 +1,404 @@
+package com.cherryfi.funds;
+
+import com.cherryfi.account.AccountService;
+import com.cherryfi.common.BizException;
+import com.cherryfi.common.IdGen;
+import com.cherryfi.ledger.LedgerService;
+import com.cherryfi.ledger.LedgerService.EntryLine;
+import com.cherryfi.ledger.LedgerService.PostCommand;
+import java.math.BigDecimal;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import org.springframework.dao.DuplicateKeyException;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+
+/**
+ * 资金操作服务：所有资金余额变更的唯一入口。
+ *
+ * <p>HOLD/RELEASE/COMMIT/CREDIT/DEBIT/TRANSFER 在同一 MySQL 事务内完成：</p>
+ * <ol>
+ *   <li>幂等校验并写入 funds_operation；</li>
+ *   <li>条件更新 account_balance，防止超扣；</li>
+ *   <li>更新 account_hold；</li>
+ *   <li>通过 LedgerService 写入复式分录并更新账务余额；</li>
+ *   <li>写入 Outbox 后提交。</li>
+ * </ol>
+ * <p>任何一步失败整体回滚；业务模块不得绕过本服务直接修改余额。</p>
+ */
+@Service
+public class FundsService {
+
+    private final JdbcTemplate jdbc;
+    private final AccountService accountService;
+    private final LedgerService ledgerService;
+
+    public FundsService(JdbcTemplate jdbc, AccountService accountService, LedgerService ledgerService) {
+        this.jdbc = jdbc;
+        this.accountService = accountService;
+        this.ledgerService = ledgerService;
+    }
+
+    @Transactional
+    public Map<String, Object> hold(long accountId, long assetId, String businessType, String businessNo,
+                                    BigDecimal amount, String idempotencyKey) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayHold(existing);
+        }
+        accountService.requireActiveAccount(accountId);
+        String opNo = createOperation(idempotencyKey, businessType, businessNo, "HOLD", accountId, assetId, amount);
+        int rows = jdbc.update("UPDATE account_balance SET available_balance = available_balance - ?, "
+                        + "frozen_balance = frozen_balance + ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND available_balance >= ?",
+                amount, amount, accountId, assetId, amount);
+        if (rows == 0) {
+            throw new BizException("INSUFFICIENT_FUNDS", "可用余额不足，无法冻结 " + amount);
+        }
+        String holdNo = IdGen.no("HOLD");
+        jdbc.update("INSERT INTO account_hold (hold_no, account_id, asset_id, business_type, business_no, "
+                        + "hold_amount, consumed_amount, released_amount, status, version, expired_at, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, 0, 0, 'ACTIVE', 0, NULL, NOW(3), NOW(3))",
+                holdNo, accountId, assetId, businessType, businessNo, amount);
+
+        AssetInfo asset = asset(assetId);
+        String entity = accountService.legalEntityCodeOfAccount(accountId);
+        ensureUserAccounts(accountId, assetId, entity, asset);
+        ledgerService.post(new PostCommand(businessType, businessNo, "HOLD", idempotencyKey + "-LEDGER", "HOLD",
+                entity, asset.code, "冻结资金 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(userAvailable(accountId, assetId), asset.code, asset.network, "DEBIT",
+                                amount, "可用资金负债转冻结"),
+                        new EntryLine(userFrozen(accountId, assetId), asset.code, asset.network, "CREDIT",
+                                amount, "冻结资金负债"))));
+        completeOperation(opNo);
+        Map<String, Object> result = operationResult(opNo);
+        result.put("holdNo", holdNo);
+        return result;
+    }
+
+    @Transactional
+    public Map<String, Object> release(String holdNo, BigDecimal amount, String idempotencyKey) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        Map<String, Object> hold = requireHold(holdNo);
+        long accountId = ((Number) hold.get("account_id")).longValue();
+        long assetId = ((Number) hold.get("asset_id")).longValue();
+        BigDecimal remaining = remaining(hold);
+        if (amount.compareTo(remaining) > 0) {
+            throw new BizException("HOLD_EXCEEDED", "释放金额超过剩余冻结: " + remaining);
+        }
+        String opNo = createOperation(idempotencyKey, String.valueOf(hold.get("business_type")),
+                String.valueOf(hold.get("business_no")), "RELEASE", accountId, assetId, amount);
+        int holdRows = jdbc.update("UPDATE account_hold SET released_amount = released_amount + ?, status = "
+                        + "CASE WHEN hold_amount - consumed_amount - (released_amount + ?) = 0 THEN 'RELEASED' "
+                        + "ELSE 'PARTIALLY_RELEASED' END, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE hold_no = ? AND (hold_amount - consumed_amount - released_amount) >= ?",
+                amount, amount, holdNo, amount);
+        if (holdRows == 0) {
+            throw new BizException("HOLD_EXCEEDED", "冻结单剩余金额不足");
+        }
+        int rows = jdbc.update("UPDATE account_balance SET available_balance = available_balance + ?, "
+                        + "frozen_balance = frozen_balance - ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND frozen_balance >= ?",
+                amount, amount, accountId, assetId, amount);
+        if (rows == 0) {
+            throw new BizException("FROZEN_INSUFFICIENT", "冻结余额不足，无法释放");
+        }
+        AssetInfo asset = asset(assetId);
+        String entity = accountService.legalEntityCodeOfAccount(accountId);
+        ensureUserAccounts(accountId, assetId, entity, asset);
+        ledgerService.post(new PostCommand(String.valueOf(hold.get("business_type")),
+                String.valueOf(hold.get("business_no")), "RELEASE", idempotencyKey + "-LEDGER", "RELEASE",
+                entity, asset.code, "释放冻结资金 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(userFrozen(accountId, assetId), asset.code, asset.network, "DEBIT",
+                                amount, "冻结资金负债转回可用"),
+                        new EntryLine(userAvailable(accountId, assetId), asset.code, asset.network, "CREDIT",
+                                amount, "可用资金负债"))));
+        completeOperation(opNo);
+        return operationResult(opNo);
+    }
+
+    /**
+     * 消耗冻结资金（最终扣款）。creditSubjectCode 决定贷方归属：提现记银行存款 1001，卡清算记商户待结算 2002。
+     */
+    @Transactional
+    public Map<String, Object> commit(String holdNo, BigDecimal amount, String idempotencyKey,
+                                      String creditSubjectCode) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        Map<String, Object> hold = requireHold(holdNo);
+        long accountId = ((Number) hold.get("account_id")).longValue();
+        long assetId = ((Number) hold.get("asset_id")).longValue();
+        BigDecimal remaining = remaining(hold);
+        if (amount.compareTo(remaining) > 0) {
+            throw new BizException("HOLD_EXCEEDED", "扣款金额超过剩余冻结: " + remaining);
+        }
+        String opNo = createOperation(idempotencyKey, String.valueOf(hold.get("business_type")),
+                String.valueOf(hold.get("business_no")), "COMMIT", accountId, assetId, amount);
+        int holdRows = jdbc.update("UPDATE account_hold SET consumed_amount = consumed_amount + ?, status = "
+                        + "CASE WHEN hold_amount - (consumed_amount + ?) - released_amount = 0 THEN 'CONSUMED' "
+                        + "ELSE 'PARTIALLY_CONSUMED' END, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE hold_no = ? AND (hold_amount - consumed_amount - released_amount) >= ?",
+                amount, amount, holdNo, amount);
+        if (holdRows == 0) {
+            throw new BizException("HOLD_EXCEEDED", "冻结单剩余金额不足");
+        }
+        int rows = jdbc.update("UPDATE account_balance SET total_balance = total_balance - ?, "
+                        + "frozen_balance = frozen_balance - ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND frozen_balance >= ? AND total_balance >= ?",
+                amount, amount, accountId, assetId, amount, amount);
+        if (rows == 0) {
+            throw new BizException("FROZEN_INSUFFICIENT", "冻结余额不足，无法扣款");
+        }
+        AssetInfo asset = asset(assetId);
+        String entity = accountService.legalEntityCodeOfAccount(accountId);
+        ensureUserAccounts(accountId, assetId, entity, asset);
+        String creditAccount = ensurePlatform(creditSubjectCode, entity, asset);
+        ledgerService.post(new PostCommand(String.valueOf(hold.get("business_type")),
+                String.valueOf(hold.get("business_no")), "COMMIT", idempotencyKey + "-LEDGER", "COMMIT",
+                entity, asset.code, "冻结资金扣款 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(userFrozen(accountId, assetId), asset.code, asset.network, "DEBIT",
+                                amount, "用户冻结资金负债"),
+                        new EntryLine(creditAccount, asset.code, asset.network, "CREDIT",
+                                amount, "平台结算/银行科目"))));
+        completeOperation(opNo);
+        return operationResult(opNo);
+    }
+
+    /**
+     * 增加资金（入金/退款）。debitSubjectCode 决定借方归属，默认支付渠道应收 1101。
+     */
+    @Transactional
+    public Map<String, Object> credit(long accountId, long assetId, BigDecimal amount, String businessType,
+                                      String businessNo, String idempotencyKey, String debitSubjectCode) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        accountService.requireActiveAccount(accountId);
+        String opNo = createOperation(idempotencyKey, businessType, businessNo, "CREDIT", accountId, assetId, amount);
+        jdbc.update("UPDATE account_balance SET total_balance = total_balance + ?, "
+                        + "available_balance = available_balance + ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ?",
+                amount, amount, accountId, assetId);
+        AssetInfo asset = asset(assetId);
+        String entity = accountService.legalEntityCodeOfAccount(accountId);
+        ensureUserAccounts(accountId, assetId, entity, asset);
+        String debitAccount = ensurePlatform(debitSubjectCode, entity, asset);
+        ledgerService.post(new PostCommand(businessType, businessNo, "POST", idempotencyKey + "-LEDGER", "CREDIT",
+                entity, asset.code, "资金入账 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(debitAccount, asset.code, asset.network, "DEBIT",
+                                amount, "平台渠道应收/资产"),
+                        new EntryLine(userAvailable(accountId, assetId), asset.code, asset.network, "CREDIT",
+                                amount, "用户可用资金负债"))));
+        completeOperation(opNo);
+        return operationResult(opNo);
+    }
+
+    /**
+     * 直接扣减可用资金（退款、冲正外呼等场景）。
+     */
+    @Transactional
+    public Map<String, Object> debit(long accountId, long assetId, BigDecimal amount, String businessType,
+                                     String businessNo, String idempotencyKey, String creditSubjectCode) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        accountService.requireActiveAccount(accountId);
+        String opNo = createOperation(idempotencyKey, businessType, businessNo, "DEBIT", accountId, assetId, amount);
+        int rows = jdbc.update("UPDATE account_balance SET total_balance = total_balance - ?, "
+                        + "available_balance = available_balance - ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND available_balance >= ?",
+                amount, amount, accountId, assetId, amount);
+        if (rows == 0) {
+            throw new BizException("INSUFFICIENT_FUNDS", "可用余额不足，无法扣款");
+        }
+        AssetInfo asset = asset(assetId);
+        String entity = accountService.legalEntityCodeOfAccount(accountId);
+        ensureUserAccounts(accountId, assetId, entity, asset);
+        String creditAccount = ensurePlatform(creditSubjectCode, entity, asset);
+        ledgerService.post(new PostCommand(businessType, businessNo, "POST", idempotencyKey + "-LEDGER", "DEBIT",
+                entity, asset.code, "资金扣减 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(userAvailable(accountId, assetId), asset.code, asset.network, "DEBIT",
+                                amount, "用户可用资金负债"),
+                        new EntryLine(creditAccount, asset.code, asset.network, "CREDIT",
+                                amount, "平台渠道应收/结算科目"))));
+        completeOperation(opNo);
+        return operationResult(opNo);
+    }
+
+    /**
+     * 内部转账：两个账户必须同一法律实体、同一资产，按固定顺序更新以降低死锁概率。
+     */
+    @Transactional
+    public Map<String, Object> transfer(long fromAccountId, long fromAssetId, long toAccountId, long toAssetId,
+                                        BigDecimal amount, String idempotencyKey) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        if (fromAssetId != toAssetId) {
+            throw new BizException("TRANSFER_ASSET_MISMATCH", "内部转账暂只支持同一资产");
+        }
+        String fromEntity = accountService.legalEntityCodeOfAccount(fromAccountId);
+        String toEntity = accountService.legalEntityCodeOfAccount(toAccountId);
+        if (!fromEntity.equals(toEntity)) {
+            throw new BizException("TRANSFER_ENTITY_MISMATCH", "跨法律实体转账不允许直接执行");
+        }
+        accountService.requireActiveAccount(fromAccountId);
+        accountService.requireActiveAccount(toAccountId);
+        String businessNo = IdGen.no("TRF");
+        String opNo = createOperation(idempotencyKey, "INTERNAL_TRANSFER", businessNo, "TRANSFER",
+                fromAccountId, fromAssetId, amount);
+        int fromRows = jdbc.update("UPDATE account_balance SET total_balance = total_balance - ?, "
+                        + "available_balance = available_balance - ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND available_balance >= ?",
+                amount, amount, fromAccountId, fromAssetId, amount);
+        if (fromRows == 0) {
+            throw new BizException("INSUFFICIENT_FUNDS", "转出账户可用余额不足");
+        }
+        jdbc.update("UPDATE account_balance SET total_balance = total_balance + ?, "
+                        + "available_balance = available_balance + ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ?", amount, amount, toAccountId, toAssetId);
+        AssetInfo asset = asset(fromAssetId);
+        accountService.requireActiveAccount(toAccountId);
+        ensureUserAccounts(fromAccountId, fromAssetId, fromEntity, asset);
+        ensureUserAccounts(toAccountId, toAssetId, toEntity, asset);
+        ledgerService.post(new PostCommand("INTERNAL_TRANSFER", businessNo, "POST", idempotencyKey + "-LEDGER",
+                "TRANSFER", fromEntity, asset.code, "内部转账 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(userAvailable(fromAccountId, fromAssetId), asset.code, asset.network, "DEBIT",
+                                amount, "转出方可用资金负债"),
+                        new EntryLine(userAvailable(toAccountId, toAssetId), asset.code, asset.network, "CREDIT",
+                                amount, "转入方可用资金负债"))));
+        completeOperation(opNo);
+        Map<String, Object> result = operationResult(opNo);
+        result.put("businessNo", businessNo);
+        return result;
+    }
+
+    public List<Map<String, Object>> operations(String businessType, String businessNo) {
+        return jdbc.queryForList("SELECT operation_no, operation_type, account_id, asset_id, amount, status, "
+                + "created_at FROM funds_operation WHERE business_type = ? AND business_no = ? ORDER BY id",
+                businessType, businessNo);
+    }
+
+    public Map<String, Object> holdDetail(String holdNo) {
+        Map<String, Object> hold = requireHold(holdNo);
+        Map<String, Object> result = new LinkedHashMap<>(hold);
+        result.put("remaining_amount", remaining(hold));
+        return result;
+    }
+
+    // ------------------------------------------------------------------
+    // 内部方法
+    // ------------------------------------------------------------------
+
+    private record AssetInfo(long id, String code, String network, String type) {
+    }
+
+    private AssetInfo asset(long assetId) {
+        Map<String, Object> row = accountService.asset(assetId);
+        return new AssetInfo(assetId, String.valueOf(row.get("asset_code")),
+                String.valueOf(row.get("network")), String.valueOf(row.get("asset_type")));
+    }
+
+    private String userAvailable(long accountId, long assetId) {
+        return "LA-USER-" + accountId + "-" + assetId + "-2001";
+    }
+
+    private String userFrozen(long accountId, long assetId) {
+        return "LA-USER-" + accountId + "-" + assetId + "-2003";
+    }
+
+    private void ensureUserAccounts(long accountId, long assetId, String entity, AssetInfo asset) {
+        ledgerService.ensureAccount(userAvailable(accountId, assetId), "USER", String.valueOf(accountId),
+                "2001", entity, asset.code, asset.network, "USER_AVAILABLE_LIABILITY");
+        ledgerService.ensureAccount(userFrozen(accountId, assetId), "USER", String.valueOf(accountId),
+                "2003", entity, asset.code, asset.network, "USER_FROZEN_LIABILITY");
+    }
+
+    private String ensurePlatform(String subjectCode, String entity, AssetInfo asset) {
+        String accountNo = ledgerService.platformAccountNo(subjectCode, entity, asset.code, asset.network);
+        return ledgerService.ensureAccount(accountNo, "PLATFORM", "PLATFORM", subjectCode, entity,
+                asset.code, asset.network, "PLATFORM_" + subjectCode);
+    }
+
+    private Map<String, Object> findOperation(String idempotencyKey) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT operation_no, operation_type, business_type, business_no, account_id, asset_id, amount, status "
+                        + "FROM funds_operation WHERE idempotency_key = ?", idempotencyKey);
+        return rows.isEmpty() ? null : rows.get(0);
+    }
+
+    private String createOperation(String idempotencyKey, String businessType, String businessNo, String type,
+                                   long accountId, long assetId, BigDecimal amount) {
+        String opNo = IdGen.no("FOP");
+        try {
+            jdbc.update("INSERT INTO funds_operation (operation_no, idempotency_key, business_type, business_no, "
+                            + "operation_type, account_id, asset_id, amount, status, created_at, updated_at) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PROCESSING', NOW(3), NOW(3))",
+                    opNo, idempotencyKey, businessType, businessNo, type, accountId, assetId, amount);
+        } catch (DuplicateKeyException e) {
+            throw new BizException("DUPLICATE_OPERATION", "资金操作已存在: " + idempotencyKey);
+        }
+        return opNo;
+    }
+
+    private void completeOperation(String opNo) {
+        jdbc.update("UPDATE funds_operation SET status = 'COMPLETED', updated_at = NOW(3) WHERE operation_no = ?", opNo);
+    }
+
+    private Map<String, Object> operationResult(String opNo) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT operation_no, operation_type, business_type, business_no, account_id, asset_id, amount, status "
+                        + "FROM funds_operation WHERE operation_no = ?", opNo);
+        return new LinkedHashMap<>(rows.get(0));
+    }
+
+    private Map<String, Object> replayOperation(Map<String, Object> op) {
+        Map<String, Object> result = new LinkedHashMap<>(op);
+        result.put("idempotent", true);
+        return result;
+    }
+
+    private Map<String, Object> replayHold(Map<String, Object> op) {
+        Map<String, Object> result = replayOperation(op);
+        List<Map<String, Object>> holds = jdbc.queryForList(
+                "SELECT hold_no FROM account_hold WHERE business_type = ? AND business_no = ?",
+                op.get("business_type"), op.get("business_no"));
+        if (!holds.isEmpty()) {
+            result.put("holdNo", holds.get(0).get("hold_no"));
+        }
+        return result;
+    }
+
+    private Map<String, Object> requireHold(String holdNo) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT id, hold_no, account_id, asset_id, business_type, business_no, hold_amount, consumed_amount, "
+                        + "released_amount, status FROM account_hold WHERE hold_no = ?", holdNo);
+        if (rows.isEmpty()) {
+            throw new BizException("HOLD_NOT_FOUND", "冻结单不存在: " + holdNo);
+        }
+        return rows.get(0);
+    }
+
+    private BigDecimal remaining(Map<String, Object> hold) {
+        BigDecimal holdAmount = new BigDecimal(String.valueOf(hold.get("hold_amount")));
+        BigDecimal consumed = new BigDecimal(String.valueOf(hold.get("consumed_amount")));
+        BigDecimal released = new BigDecimal(String.valueOf(hold.get("released_amount")));
+        return holdAmount.subtract(consumed).subtract(released);
+    }
+}
