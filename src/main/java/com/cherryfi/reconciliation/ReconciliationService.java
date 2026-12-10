@@ -274,10 +274,36 @@ public class ReconciliationService {
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("amount"))));
         }
+        List<Map<String, Object>> feeRows = jdbc.queryForList(
+                "SELECT w.withdrawal_no, am.asset_code, w.fee_amount FROM withdrawal_order w "
+                        + "JOIN asset_master am ON am.id = w.asset_id "
+                        + "WHERE w.status = 'CONFIRMED' AND w.fee_amount > 0 "
+                        + "AND NOT EXISTS (SELECT 1 FROM ledger_entry e JOIN ledger_account la "
+                        + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'CHAIN_WITHDRAWAL' "
+                        + "  AND e.business_no = w.withdrawal_no AND la.subject_id = 4002)");
+        for (Map<String, Object> row : feeRows) {
+            diffs.add(new Diff("WITHDRAWAL_FEE_WITHOUT_REVENUE", "ERROR",
+                    String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                    null, dec(row.get("fee_amount"))));
+        }
+        List<Map<String, Object>> withdrawalGasRows = jdbc.queryForList(
+                "SELECT w.withdrawal_no, am.asset_code, w.gas_fee_amount FROM withdrawal_order w "
+                        + "JOIN asset_master am ON am.id = w.gas_asset_id "
+                        + "WHERE w.status = 'CONFIRMED' AND w.gas_fee_amount > 0 "
+                        + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction lt "
+                        + "  WHERE lt.business_type = 'CHAIN_WITHDRAWAL_GAS' "
+                        + "    AND lt.business_no = w.withdrawal_no)");
+        for (Map<String, Object> row : withdrawalGasRows) {
+            diffs.add(new Diff("WITHDRAWAL_GAS_WITHOUT_LEDGER", "ERROR",
+                    String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                    null, dec(row.get("gas_fee_amount"))));
+        }
         List<Map<String, Object>> gasRows = jdbc.queryForList(
                 "SELECT t.chain_id, t.tx_hash, am.asset_code, t.gas_fee_amount "
                         + "FROM blockchain_transaction t JOIN asset_master am ON am.id = t.gas_asset_id "
                         + "WHERE t.status = 'CONFIRMED' AND t.gas_fee_amount > 0 "
+                        + "AND NOT EXISTS (SELECT 1 FROM withdrawal_order w "
+                        + "  WHERE w.chain_id = t.chain_id AND w.tx_hash = t.tx_hash) "
                         + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction lt "
                         + "  WHERE lt.business_type = 'CHAIN_SWEEP_GAS' "
                         + "    AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash))");

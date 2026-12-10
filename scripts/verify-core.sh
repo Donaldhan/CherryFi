@@ -49,6 +49,38 @@ assert_eq() {
   fi
 }
 
+addr_bal() {
+  http GET "/custody/addresses/$1/balance?assetId=8&chainId=ETHEREUM" | python3 -c '
+import sys, json, decimal
+d = json.load(sys.stdin, parse_float=decimal.Decimal)
+print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
+'
+}
+addr_bal_asset() {
+  http GET "/custody/addresses/$1/balance?assetId=$2&chainId=ETHEREUM" | python3 -c '
+import sys, json, decimal
+d = json.load(sys.stdin, parse_float=decimal.Decimal)
+print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
+'
+}
+ledger_net() {
+  http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-$1-" | python3 -c '
+import sys, json, decimal
+rows = json.load(sys.stdin, parse_float=decimal.Decimal)
+total = decimal.Decimal(0)
+for r in rows:
+    if r["currency"] != sys.argv[1]:
+        continue
+    debit = decimal.Decimal(str(r["debit_total"]))
+    credit = decimal.Decimal(str(r["credit_total"]))
+    total += debit - credit if r["normal_side"] == "DEBIT" else credit - debit
+print(format(total.normalize(), "f"))
+' "$2"
+}
+dec_sub() {
+  python3 -c 'import sys, decimal; print(format((decimal.Decimal(sys.argv[1]) - decimal.Decimal(sys.argv[2])).normalize(), "f"))' "$1" "$2"
+}
+
 echo "== 0. 健康检查 =="
 HEALTH="$(curl -sS -m 5 "${BASE%/api/v1}/actuator/health" || true)"
 echo "  $HEALTH"
@@ -109,9 +141,13 @@ assert_eq "提币单状态" "$(echo "$CWD" | jget status)" "FROZEN"
 assert_eq "提币后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "40.5"
 assert_eq "提币后可用余额" "$(bal "$ACC_C" 8 available_balance)" "210"
 assert_eq "广播后状态" "$(http POST "/custody/withdrawals/$CWD_NO/broadcast" "{\"txHash\":\"0xwd$RUN\"}" | jget status)" "BROADCASTED"
+L1002_USDC_BEFORE_WD="$(ledger_net 1002 USDC)"
+REV_4002_BEFORE="$(ledger_net 4002 USDC)"
 assert_eq "确认后状态" "$(http POST "/custody/withdrawals/$CWD_NO/confirm" | jget status)" "CONFIRMED"
 assert_eq "确认后总余额" "$(bal "$ACC_C" 8 total_balance)" "210"
 assert_eq "确认后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "0"
+assert_eq "确认后 1002 USDC 仅减少本金" "$(dec_sub "$L1002_USDC_BEFORE_WD" "$(ledger_net 1002 USDC)")" "40"
+assert_eq "确认后手续费收入 4002 增加" "$(dec_sub "$(ledger_net 4002 USDC)" "$REV_4002_BEFORE")" "0.5"
 
 REPLAY_WD="$(http POST /custody/withdrawals "$CWD_BODY")"
 assert_eq "重复提币返回同一单号" "$(echo "$REPLAY_WD" | jget withdrawal_no)" "$CWD_NO"
@@ -124,33 +160,19 @@ assert_eq "提币失败状态" "$(http POST "/custody/withdrawals/$CWD2_NO/fail"
 assert_eq "提币失败后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "0"
 assert_eq "提币失败后总余额" "$(bal "$ACC_C" 8 total_balance)" "210"
 
+echo "== 2c-2. 提币 Gas（平台自付 ETH，跨币种）=="
+ETH_WD_1002_BEFORE="$(ledger_net 1002 ETH)"
+ETH_WD_5002_BEFORE="$(ledger_net 5002 ETH)"
+CWD3="$(http POST /custody/withdrawals "{\"accountId\":$ACC_C,\"assetId\":8,\"amount\":\"10\",\"feeAmount\":\"0.1\",\"chainId\":\"ETHEREUM\",\"toAddress\":\"0xtogas$RUN\",\"gasAssetId\":5,\"gasFeeAmount\":\"0.001\",\"idempotencyKey\":\"VERIFY-CWD-GAS-$RUN\"}")"
+CWD3_NO="$(echo "$CWD3" | jget withdrawal_no)"
+assert_eq "带 Gas 提币单状态" "$(echo "$CWD3" | jget status)" "FROZEN"
+http POST "/custody/withdrawals/$CWD3_NO/broadcast" "{\"txHash\":\"0xwdgas$RUN\"}" >/dev/null
+assert_eq "带 Gas 提币确认状态" "$(http POST "/custody/withdrawals/$CWD3_NO/confirm" | jget status)" "CONFIRMED"
+assert_eq "提币后用户总余额" "$(bal "$ACC_C" 8 total_balance)" "199.9"
+assert_eq "提币 Gas 扣减 1002 ETH" "$(dec_sub "$ETH_WD_1002_BEFORE" "$(ledger_net 1002 ETH)")" "0.001"
+assert_eq "提币 Gas 费用 5002 增加" "$(dec_sub "$(ledger_net 5002 ETH)" "$ETH_WD_5002_BEFORE")" "0.001"
+
 echo "== 2d. 钱包归集 Mock（充值地址 -> 热钱包）=="
-addr_bal() {
-  http GET "/custody/addresses/$1/balance?assetId=8&chainId=ETHEREUM" | python3 -c '
-import sys, json, decimal
-d = json.load(sys.stdin, parse_float=decimal.Decimal)
-print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
-'
-}
-addr_bal_asset() {
-  http GET "/custody/addresses/$1/balance?assetId=$2&chainId=ETHEREUM" | python3 -c '
-import sys, json, decimal
-d = json.load(sys.stdin, parse_float=decimal.Decimal)
-print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
-'
-}
-ledger_net() {
-  http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-$1-" | python3 -c '
-import sys, json, decimal
-rows = json.load(sys.stdin, parse_float=decimal.Decimal)
-total = sum((decimal.Decimal(str(r["debit_total"])) - decimal.Decimal(str(r["credit_total"]))
-             for r in rows if r["currency"] == sys.argv[1]), decimal.Decimal(0))
-print(format(total.normalize(), "f"))
-' "$2"
-}
-dec_sub() {
-  python3 -c 'import sys, decimal; print(format(decimal.Decimal(sys.argv[1]) - decimal.Decimal(sys.argv[2]), "f"))' "$1" "$2"
-}
 ledger_1002_usdc() {
   http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-1002-" | python3 -c '
 import sys, json, decimal

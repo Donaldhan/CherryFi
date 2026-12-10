@@ -21,7 +21,7 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li><b>充值</b>：按 {@code (chain_id, tx_hash, event_index)} 幂等写入链上交易/事件与充值单，
  *       通过 Funds 入账（借方 1002 链上钱包资产），并写外部流水；</li>
  *   <li><b>提币</b>：创建提币单并冻结 {@code amount + fee_amount}，模拟广播写入 {@code tx_hash}，
- *       确认时扣减冻结并贷记 1002，失败时释放冻结。</li>
+ *       确认时本金贷记 1002、用户手续费贷记 4002 收入；平台自付 Gas 记 5002 费用；失败时释放冻结。</li>
  *   <li><b>归集</b>：平台自有地址之间的链上划转，只记录链上交易与地址余额，不改变客户负债和 1002 总额，
  *       因此归集本金<b>不产生账务分录</b>；Gas 由平台自付，单独记为 5002 费用（跨币种，如 ERC20 归集消耗 ETH）。</li>
  * </ul>
@@ -130,11 +130,13 @@ public class CustodyService {
     /**
      * 创建链上提币单：冻结 {@code amount + feeAmount}，等待模拟广播。
      *
-     * <p>幂等键落在冻结操作的 {@code funds_operation.idempotency_key} 上，重复请求返回同一提币单。</p>
+     * <p>幂等键落在冻结操作的 {@code funds_operation.idempotency_key} 上，重复请求返回同一提币单。
+     * 用户手续费属于平台收入；Gas 由平台热钱包自付，可跨币种（如 ETH），在创建时登记。</p>
      */
     @Transactional
     public Map<String, Object> createWithdrawal(long accountId, long assetId, BigDecimal amount, BigDecimal feeAmount,
-                                                String chainId, String toAddress, String idempotencyKey) {
+                                                String chainId, String toAddress, BigDecimal gasFeeAmount,
+                                                Long gasAssetId, String gasPayerAddress, String idempotencyKey) {
         Map<String, Object> asset = requireChainAccount(accountId, assetId, chainId);
         String holdKey = "CHAIN-WD-HOLD:" + idempotencyKey;
         List<Map<String, Object>> existingOps = jdbc.queryForList(
@@ -145,6 +147,20 @@ public class CustodyService {
             return result;
         }
 
+        BigDecimal gasFee = gasFeeAmount == null ? BigDecimal.ZERO : gasFeeAmount;
+        if (gasFee.signum() < 0) {
+            throw new BizException("INVALID_GAS_FEE", "Gas 费用不能为负数");
+        }
+        String gasPayer = null;
+        if (gasFee.signum() > 0) {
+            if (gasAssetId == null) {
+                throw new BizException("GAS_ASSET_REQUIRED", "支付 Gas 时必须指定 gasAssetId");
+            }
+            requireChainAsset(gasAssetId, chainId);
+            gasPayer = gasPayerAddress == null || gasPayerAddress.isBlank()
+                    ? "MOCK-HOT-WALLET-" + chainId : gasPayerAddress;
+        }
+
         Map<String, Object> account = accountService.accountRow(accountId);
         long userId = ((Number) account.get("holder_id")).longValue();
         String withdrawalNo = IdGen.no("CWD");
@@ -152,10 +168,11 @@ public class CustodyService {
         Map<String, Object> hold = fundsService.hold(accountId, assetId, "CHAIN_WITHDRAWAL", withdrawalNo,
                 total, holdKey);
         jdbc.update("INSERT INTO withdrawal_order (withdrawal_no, user_id, account_id, asset_id, chain_id, "
-                        + "to_address, amount, fee_amount, hold_no, status, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FROZEN', NOW(3), NOW(3))",
+                        + "to_address, amount, fee_amount, gas_asset_id, gas_fee_amount, gas_payer_address, hold_no, "
+                        + "status, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'FROZEN', NOW(3), NOW(3))",
                 withdrawalNo, userId, accountId, assetId, chainId, toAddress, amount, feeAmount,
-                hold.get("holdNo"));
+                gasFee.signum() > 0 ? gasAssetId : null, gasFee, gasPayer, hold.get("holdNo"));
 
         Map<String, Object> result = withdrawal(withdrawalNo);
         result.put("assetCode", asset.get("asset_code"));
@@ -190,7 +207,7 @@ public class CustodyService {
     }
 
     /**
-     * 模拟链上确认：消耗冻结资金，贷记 1002 链上钱包资产（含网络手续费），写链上交易与外部流水。
+     * 模拟链上确认：本金贷记 1002、用户手续费贷记 4002 收入；平台自付 Gas 单独记 借 5002 / 贷 1002。
      */
     @Transactional
     public Map<String, Object> confirmWithdrawal(String withdrawalNo) {
@@ -202,26 +219,43 @@ public class CustodyService {
         if (!"BROADCASTED".equals(order.get("status"))) {
             throw new BizException("WITHDRAWAL_STATUS_INVALID", "只有已广播的提币单可以确认: " + order.get("status"));
         }
+        long accountId = ((Number) order.get("account_id")).longValue();
         long assetId = ((Number) order.get("asset_id")).longValue();
         String chainId = String.valueOf(order.get("chain_id"));
         String txHash = String.valueOf(order.get("tx_hash"));
         BigDecimal amount = new BigDecimal(String.valueOf(order.get("amount")));
         BigDecimal fee = new BigDecimal(String.valueOf(order.get("fee_amount")));
-        BigDecimal total = amount.add(fee);
         String currency = String.valueOf(order.get("asset_code"));
+        String entity = String.valueOf(accountService.accountRow(accountId).get("entity_code"));
 
-        fundsService.commit(String.valueOf(order.get("hold_no")), total, "CHAIN-WD-COMMIT:" + withdrawalNo, "1002");
+        // 借用户冻结负债(amount+fee) / 贷 1002 本金 / 贷 4002 手续费收入
+        fundsService.commitWithFee(String.valueOf(order.get("hold_no")), amount, fee,
+                "CHAIN-WD-COMMIT:" + withdrawalNo, "1002", "4002");
         ensurePlatformAddress(chainId, assetId, "MOCK-HOT-WALLET-" + chainId, "SWEEP");
 
+        Long gasAssetId = order.get("gas_asset_id") == null
+                ? null : ((Number) order.get("gas_asset_id")).longValue();
+        BigDecimal gasFee = new BigDecimal(String.valueOf(
+                order.get("gas_fee_amount") == null ? 0 : order.get("gas_fee_amount")));
+        String gasPayer = order.get("gas_payer_address") == null
+                ? null : String.valueOf(order.get("gas_payer_address"));
+        if (gasFee.signum() > 0) {
+            // Gas 由平台热钱包以链原生币支付，单独记费用，不占用用户手续费
+            ensurePlatformAddress(chainId, gasAssetId, gasPayer, "SWEEP");
+            fundsService.chargeChainGas("CHAIN_WITHDRAWAL_GAS", withdrawalNo, gasAssetId, gasFee, entity,
+                    "CHAIN-WD-GAS:" + withdrawalNo);
+        }
+
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
-                        + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
-                        + "VALUES (?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3), NOW(3))",
-                chainId, txHash, "MOCK-HOT-WALLET-" + chainId, order.get("to_address"), assetId, amount, fee,
-                MOCK_CONFIRMATIONS);
+                        + "to_address, asset_id, amount, fee_amount, gas_asset_id, gas_fee_amount, gas_payer_address, "
+                        + "confirmation_count, status, created_at, updated_at) "
+                        + "VALUES (?, ?, 0, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'CONFIRMED', NOW(3), NOW(3))",
+                chainId, txHash, "MOCK-HOT-WALLET-" + chainId, order.get("to_address"), assetId, amount,
+                gasAssetId, gasFee, gasPayer, MOCK_CONFIRMATIONS);
         jdbc.update("INSERT INTO external_transaction (institution_code, external_transaction_id, transaction_type, "
                         + "direction, currency, amount, fee_amount, payment_reference, transaction_time, reconcile_status, "
-                        + "created_at) VALUES (?, ?, 'CHAIN_WITHDRAWAL', 'DEBIT', ?, ?, ?, ?, NOW(3), 'MATCHED', NOW(3))",
-                "CHAIN_" + chainId, chainId + ":" + txHash + ":0", currency, amount, fee, withdrawalNo);
+                        + "created_at) VALUES (?, ?, 'CHAIN_WITHDRAWAL', 'DEBIT', ?, ?, 0, ?, NOW(3), 'MATCHED', NOW(3))",
+                "CHAIN_" + chainId, chainId + ":" + txHash + ":0", currency, amount, withdrawalNo);
         jdbc.update("UPDATE withdrawal_order SET status = 'CONFIRMED', updated_at = NOW(3) "
                 + "WHERE withdrawal_no = ? AND status = 'BROADCASTED'", withdrawalNo);
         return withdrawal(withdrawalNo);

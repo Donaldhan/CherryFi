@@ -56,6 +56,9 @@ public class CustodyController {
         Object fee = body.get("feeAmount");
         BigDecimal feeAmount = fee == null || String.valueOf(fee).isBlank()
                 ? BigDecimal.ZERO : Req.dec(body, "feeAmount");
+        Object gasFee = body.get("gasFeeAmount");
+        BigDecimal gasFeeAmount = gasFee == null || String.valueOf(gasFee).isBlank()
+                ? BigDecimal.ZERO : Req.dec(body, "gasFeeAmount");
         return custodyService.createWithdrawal(
                 Req.lng(body, "accountId"),
                 Req.lng(body, "assetId"),
@@ -63,6 +66,9 @@ public class CustodyController {
                 feeAmount,
                 Req.str(body, "chainId"),
                 Req.str(body, "toAddress"),
+                gasFeeAmount,
+                Req.lngOrNull(body, "gasAssetId"),
+                Req.strOr(body, "gasPayerAddress", null),
                 Req.str(body, "idempotencyKey"));
     }
 

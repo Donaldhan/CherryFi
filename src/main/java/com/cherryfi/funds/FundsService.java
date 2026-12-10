@@ -130,6 +130,25 @@ public class FundsService {
     @Transactional
     public Map<String, Object> commit(String holdNo, BigDecimal amount, String idempotencyKey,
                                       String creditSubjectCode) {
+        return commitWithFee(holdNo, amount, BigDecimal.ZERO, idempotencyKey, creditSubjectCode, null);
+    }
+
+    /**
+     * 消耗冻结资金并拆分本金与手续费：本金贷记 creditSubjectCode，手续费贷记 feeSubjectCode。
+     *
+     * <p>提币场景下用户支付的 fee 留在平台，属于收入而非资产流出，因此不能与本金一起贷记 1002。</p>
+     */
+    @Transactional
+    public Map<String, Object> commitWithFee(String holdNo, BigDecimal amount, BigDecimal feeAmount,
+                                             String idempotencyKey, String creditSubjectCode,
+                                             String feeSubjectCode) {
+        BigDecimal fee = feeAmount == null ? BigDecimal.ZERO : feeAmount;
+        if (amount.signum() <= 0 || fee.signum() < 0) {
+            throw new BizException("LEDGER_INVALID", "扣款本金必须大于零，手续费不能为负");
+        }
+        if (fee.signum() > 0 && (feeSubjectCode == null || feeSubjectCode.isBlank())) {
+            throw new BizException("LEDGER_INVALID", "收取手续费时必须指定收入科目");
+        }
         Map<String, Object> existing = findOperation(idempotencyKey);
         if (existing != null) {
             return replayOperation(existing);
@@ -137,39 +156,43 @@ public class FundsService {
         Map<String, Object> hold = requireHold(holdNo);
         long accountId = ((Number) hold.get("account_id")).longValue();
         long assetId = ((Number) hold.get("asset_id")).longValue();
+        BigDecimal total = amount.add(fee);
         BigDecimal remaining = remaining(hold);
-        if (amount.compareTo(remaining) > 0) {
+        if (total.compareTo(remaining) > 0) {
             throw new BizException("HOLD_EXCEEDED", "扣款金额超过剩余冻结: " + remaining);
         }
         String opNo = createOperation(idempotencyKey, String.valueOf(hold.get("business_type")),
-                String.valueOf(hold.get("business_no")), "COMMIT", accountId, assetId, amount);
+                String.valueOf(hold.get("business_no")), "COMMIT", accountId, assetId, total);
         int holdRows = jdbc.update("UPDATE account_hold SET consumed_amount = consumed_amount + ?, status = "
                         + "CASE WHEN hold_amount - (consumed_amount + ?) - released_amount = 0 THEN 'CONSUMED' "
                         + "ELSE 'PARTIALLY_CONSUMED' END, version = version + 1, updated_at = NOW(3) "
                         + "WHERE hold_no = ? AND (hold_amount - consumed_amount - released_amount) >= ?",
-                amount, amount, holdNo, amount);
+                total, total, holdNo, total);
         if (holdRows == 0) {
             throw new BizException("HOLD_EXCEEDED", "冻结单剩余金额不足");
         }
         int rows = jdbc.update("UPDATE account_balance SET total_balance = total_balance - ?, "
                         + "frozen_balance = frozen_balance - ?, version = version + 1, updated_at = NOW(3) "
                         + "WHERE account_id = ? AND asset_id = ? AND frozen_balance >= ? AND total_balance >= ?",
-                amount, amount, accountId, assetId, amount, amount);
+                total, total, accountId, assetId, total, total);
         if (rows == 0) {
             throw new BizException("FROZEN_INSUFFICIENT", "冻结余额不足，无法扣款");
         }
         AssetInfo asset = asset(assetId);
         String entity = accountService.legalEntityCodeOfAccount(accountId);
         ensureUserAccounts(accountId, assetId, entity, asset);
-        String creditAccount = ensurePlatform(creditSubjectCode, entity, asset);
+        List<EntryLine> entries = new java.util.ArrayList<>();
+        entries.add(new EntryLine(userFrozen(accountId, assetId), asset.code, asset.network, "DEBIT",
+                total, "用户冻结资金负债"));
+        entries.add(new EntryLine(ensurePlatform(creditSubjectCode, entity, asset), asset.code, asset.network,
+                "CREDIT", amount, "平台结算/银行科目"));
+        if (fee.signum() > 0) {
+            entries.add(new EntryLine(ensurePlatform(feeSubjectCode, entity, asset), asset.code, asset.network,
+                    "CREDIT", fee, "平台手续费收入"));
+        }
         ledgerService.post(new PostCommand(String.valueOf(hold.get("business_type")),
                 String.valueOf(hold.get("business_no")), "COMMIT", idempotencyKey + "-LEDGER", "COMMIT",
-                entity, asset.code, "冻结资金扣款 " + amount + " " + asset.code, null,
-                List.of(
-                        new EntryLine(userFrozen(accountId, assetId), asset.code, asset.network, "DEBIT",
-                                amount, "用户冻结资金负债"),
-                        new EntryLine(creditAccount, asset.code, asset.network, "CREDIT",
-                                amount, "平台结算/银行科目"))));
+                entity, asset.code, "冻结资金扣款 " + total + " " + asset.code, null, entries));
         completeOperation(opNo);
         return operationResult(opNo);
     }

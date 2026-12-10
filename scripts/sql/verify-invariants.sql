@@ -160,7 +160,38 @@ FROM blockchain_transaction t
 WHERE t.status = 'CONFIRMED'
   AND t.gas_fee_amount > 0
   AND NOT EXISTS (
+      SELECT 1 FROM withdrawal_order w
+      WHERE w.chain_id = t.chain_id AND w.tx_hash = t.tx_hash
+  )
+  AND NOT EXISTS (
       SELECT 1 FROM ledger_transaction lt
       WHERE lt.business_type = 'CHAIN_SWEEP_GAS'
         AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash)
+  );
+
+SELECT 'chain_withdrawal_fee_revenue' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+WHERE w.status = 'CONFIRMED'
+  AND w.fee_amount > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'CHAIN_WITHDRAWAL'
+        AND e.business_no = w.withdrawal_no
+        AND la.subject_id = 4002
+  );
+
+SELECT 'chain_withdrawal_gas_bounds' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+WHERE w.gas_fee_amount < 0
+   OR (w.gas_fee_amount > 0 AND (w.gas_asset_id IS NULL OR w.gas_payer_address IS NULL));
+
+SELECT 'chain_withdrawal_gas_without_ledger' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+WHERE w.status = 'CONFIRMED'
+  AND w.gas_fee_amount > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM ledger_transaction lt
+      WHERE lt.business_type = 'CHAIN_WITHDRAWAL_GAS'
+        AND lt.business_no = w.withdrawal_no
   );

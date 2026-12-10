@@ -200,19 +200,29 @@ POST /custody/deposits/mock
 POST /custody/withdrawals
   1. 校验资产为 CRYPTO、chainId 与 network 一致、账户已开通资产、目标地址非空
   2. Funds.hold 冻结 amount + fee_amount（幂等键落在 funds_operation）
-  3. withdrawal_order（FROZEN，记录 hold_no）
+  3. withdrawal_order（FROZEN，记录 hold_no；可选登记 gas_asset_id / gas_fee_amount）
 
 POST /custody/withdrawals/{no}/broadcast  {"txHash": "0x..."}
   4. 模拟签名与广播：写入 tx_hash、signing_request_id，状态 BROADCASTED
 
 POST /custody/withdrawals/{no}/confirm
-  5. Funds.commit 消耗冻结（含网络手续费），贷记 1002 链上钱包资产
-  6. 写 blockchain_transaction（出账）与 external_transaction（CHAIN_{chainId}，DEBIT，MATCHED）
-  7. withdrawal_order → CONFIRMED
+  5. Funds.commitWithFee：借 2003(amount+fee) / 贷 1002(amount) / 贷 4002 提币手续费收入(fee)
+  6. 若登记了 Gas：Funds.chargeChainGas → 借 5002 链上网络手续费 / 贷 1002(gas 资产)
+  7. 写 blockchain_transaction（本金出账，fee_amount=0，Gas 单独字段）与 external_transaction（DEBIT，MATCHED）
+  8. withdrawal_order → CONFIRMED
 
 POST /custody/withdrawals/{no}/fail
-  8. 释放全部冻结，withdrawal_order → FAILED
+  9. 释放全部冻结，withdrawal_order → FAILED
 ```
+
+用户手续费与链上 Gas 是两个独立概念：手续费是平台对用户的定价（收入），Gas 是平台支付给矿工的成本，**都由平台承担 Gas，不从用户手续费中直接抵扣**：
+
+| 事项 | 分录 | 说明 |
+| --- | --- | --- |
+| 用户提币 40 USDC，收 0.5 手续费 | 借 2003 用户冻结负债 40.5 / 贷 1002 40 / 贷 4002 0.5 | 手续费留在平台，不流出链上 |
+| 提币 Gas 0.002 ETH（平台自付） | 借 5002 链上网络手续费 / 贷 1002 链上钱包资产 | 平台成本，与用户手续费无关 |
+
+即采用**总额法**：`fee` 确认收入、Gas 确认费用，两者差额为该笔提币对平台的净贡献。若把 `fee` 与本金一起贷记 `1002`，会低估链上资产并漏记收入。
 
 钱包归集的处理顺序：
 
@@ -323,13 +333,13 @@ WHERE account_id = ? AND asset_id = ?
 | `LEDGER_BALANCE` | 账务余额快照与分录汇总是否一致（按账户 + 币种 + 网络） |
 | `TX_ENTRY` | `POSTED` 交易是否缺分录、是否存在孤立分录 |
 | `ACCOUNT_LEDGER` | 账户余额与账务用户负债（`2001 + 2003`）是否一致 |
-| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录 |
+| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录 |
 | `BANK` | 外部流水 `PENDING` 未匹配 |
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
 | `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
 | `TRIAL_BALANCE` | 试算平衡：按法律实体 + 币种 + 网络，借方发生额合计必须等于贷方发生额合计 |
 
-`CHAIN` 口径：平台地址流入按金额、流出按 `金额 + 网络手续费` 计，与提币贷记 1002 的口径一致；归集本金发生在两个平台地址之间，净影响为 0；归集 Gas 按 `gas_asset_id` 对应币种从平台地址流出中扣减，与 `借 5002 / 贷 1002` 的费用分录对应。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。
+`CHAIN` 口径：平台地址流入按金额；提币流出按 `本金 + 实际链上 Gas` 计，用户手续费不进入链上流出（它只是平台收入）；归集本金发生在两个平台地址之间，净影响为 0；提币/归集 Gas 按 `gas_asset_id` 对应币种从平台地址流出中扣减，与 `借 5002 / 贷 1002` 的费用分录对应。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。若同币种存在真实网络费，仍记在 `blockchain_transaction.fee_amount` 并计入流出。
 
 任务统计口径：`total_count` 为实际执行的检查项数，`matched_count` 为无差异的检查项数，`unmatched_count` 为有差异的检查项数，`difference_count` 为差异明细条数。
 
@@ -342,10 +352,11 @@ WHERE account_id = ? AND asset_id = ?
 - 入账借方固定为 `1002 链上钱包资产`，与法币入金的 `1101 支付渠道应收` 区分，便于按科目核对链上资产。
 - 资产网络必须与 `asset_master.network` 一致（如 USDC-ERC20 只能走 `ETHEREUM`），防止跨链错记。
 - 提币申请冻结 `amount + fee_amount`，幂等键落在 `funds_operation`，重复请求返回同一提币单且不重复冻结。
+- 提币手续费按总额法确认收入（`4002`），只有本金贷记 `1002`；手续费属于平台留存，不是链上资产流出。
 - 提币只有在 `BROADCASTED` 且已写入 `tx_hash` 后才能确认；确认/失败与余额、分录、链上交易、外部流水同一事务提交。
 - 归集只写链上交易，不触碰 Funds/Ledger 的余额与用户负债；金额不得超过转出地址余额，幂等键为 `(chain_id, tx_hash, 0)`。
-- 归集 Gas 由平台自付，按 Gas 资产跨币种记账：借 `5002` / 贷 `1002`；Gas 与归集本金在同一事务内落库，重复归集不会重复计提费用。
-- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产网络/费用分录完整性。
+- 提币与归集的 Gas 均由平台自付，按 Gas 资产跨币种记账：借 `5002` / 贷 `1002`；Gas 与主交易在同一事务内落库，重复请求不会重复计提费用。
+- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、提币手续费必须有 `4002` 收入分录、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产/费用分录完整性。
 
 ### 4.7 账户间划转的并发与安全
 
@@ -380,7 +391,7 @@ WHERE account_id = ? AND asset_id = ?
 | POST | `/cards/authorizations`、`.../clearing`、`.../refunds`、`.../reversal` | 授权、清算、退款、撤销 |
 | POST | `/custody/deposits/mock` | 模拟已确认的链上充值（链上事件 + 充值单 + 入账） |
 | GET | `/custody/deposits/{depositNo}`、`/custody/deposits?accountId=` | 链上充值单详情、账户充值记录 |
-| POST | `/custody/withdrawals` | 创建链上提币单（冻结 amount + fee） |
+| POST | `/custody/withdrawals` | 创建链上提币单（冻结 amount + fee；可选 gasAssetId/gasFeeAmount） |
 | POST | `/custody/withdrawals/{no}/broadcast`、`/confirm`、`/fail` | 模拟广播、确认、失败 |
 | GET | `/custody/withdrawals/{no}`、`/custody/withdrawals?accountId=` | 链上提币单详情、账户提币记录 |
 | POST | `/custody/sweeps` | 模拟钱包归集（平台地址间划转不记账；可选 `gasAssetId/gasFeeAmount` 记 5002 费用） |
@@ -436,14 +447,15 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 
 - 法币入金确认、冻结、部分扣款、释放、幂等重放、超释放拒绝；
 - 链上充值 Mock：`1002` 入账、账务过账、重复链上事件幂等、未开通资产被拒绝；
-- 链上提币 Mock：冻结含手续费、广播、确认扣款、重复请求幂等、失败释放冻结；
+- 链上提币 Mock：冻结含手续费、广播、确认扣款、手续费计入 `4002` 收入、重复请求幂等、失败释放冻结；
+- 链上提币 Gas（跨币种）：ETH 扣减、`借 5002 / 贷 1002` 费用分录、手续费与 Gas 分开记账；
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
 - 归集 Gas（跨币种）：ETH 余额扣减、`借 5002 / 贷 1002` 费用分录、本金不改变 `1002` USDC 总额、重复归集不重复扣 Gas、缺失 `gasAssetId` 被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账执行 8 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 22 项不变量全部为 0。
+- SQL 层 25 项不变量全部为 0。
 
 链上充值示例：
 
@@ -460,17 +472,20 @@ curl -sS -X POST http://localhost:8080/api/v1/custody/deposits/mock \
 链上提币示例：
 
 ```bash
-# 1. 创建提币单：冻结 40 + 0.5 网络手续费
+# 1. 创建提币单：冻结 40 + 0.5 用户手续费；可选登记平台自付的 0.002 ETH Gas
 curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals \
   -H 'Content-Type: application/json' \
   -d '{"accountId":1,"assetId":8,"amount":"40","feeAmount":"0.5",
-       "chainId":"ETHEREUM","toAddress":"0xto","idempotencyKey":"wd-001"}'
+       "chainId":"ETHEREUM","toAddress":"0xto",
+       "gasAssetId":5,"gasFeeAmount":"0.002","idempotencyKey":"wd-001"}'
 # 2. 模拟签名并广播
 curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals/{withdrawalNo}/broadcast \
   -H 'Content-Type: application/json' -d '{"txHash":"0xdef456"}'
 # 3. 模拟链上确认（失败时改为 /fail）
 curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals/{withdrawalNo}/confirm
 ```
+
+确认后的账务：`借 2003 40.5 / 贷 1002 40 / 贷 4002 提币手续费收入 0.5`；Gas 另记 `借 5002 0.002 ETH / 贷 1002 0.002 ETH`。用户手续费是平台收入，不等于链上 Gas。
 
 钱包归集示例（本金不产生账务分录；Gas 由平台自付，记 5002 费用）：
 
@@ -500,7 +515,7 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 
 - 3 个法律实体：`US_ENTITY`、`EU_ENTITY`、`UK_ENTITY`。
 - 9 个资产：USD、EUR、GBP、BTC、ETH、USDT-ERC20、USDT-TRC20、USDC-ERC20、SOL。
-- 12 个会计科目（资产、负债、收入、费用）。
+- 13 个会计科目（资产、负债、收入、费用）。
 - 5 个 Treasury 资金账户、8 个支付渠道、1 个 USD 虚拟卡产品。
 - 演示用户 `1001/1002/1003` 与企业 `2001`。
 
