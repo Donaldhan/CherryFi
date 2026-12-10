@@ -275,6 +275,19 @@ TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"ALL\",\"legalEntityId\"
 TASK_NO="$(echo "$TASK" | jget task_no)"
 RESULT="$(http POST "/reconciliation/tasks/$TASK_NO/run")"
 assert_eq "对账差异数" "$(echo "$RESULT" | jget difference_count)" "0"
+assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "6"
+assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "6"
+
+CHAIN_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"CHAIN\",\"legalEntityId\":1}")"
+CHAIN_TASK_NO="$(echo "$CHAIN_TASK" | jget task_no)"
+assert_eq "链上对账差异数" "$(http POST "/reconciliation/tasks/$CHAIN_TASK_NO/run" | jget difference_count)" "0"
+
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/reconciliation/tasks" \
+  -H 'Content-Type: application/json' -d '{"taskType":"UNKNOWN"}')"
+assert_eq "未知对账类型被拒绝(HTTP)" "$CODE" "400"
+assert_eq "未知对账类型错误码" "$(cat "$TMP_BODY" | jget code)" "TASK_TYPE_UNSUPPORTED"
+rm -f "$TMP_BODY"
 
 echo
 echo "======================================"

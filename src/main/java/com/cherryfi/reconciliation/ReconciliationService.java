@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -14,10 +15,16 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 对账服务：从多个独立数据维度发现差异，但不对历史分录做直接修改。
  *
- * <p>支持：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、外部流水未匹配。</p>
+ * <p>支持 6 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
+ * 外部流水未匹配、链上地址余额与 1002 账务的勾稽。</p>
+ * <p>任务统计：{@code total_count} 为执行的检查项数，{@code matched_count} 为无差异的检查项数，
+ * {@code difference_count} 为差异条数。</p>
  */
 @Service
 public class ReconciliationService {
+
+    private static final Set<String> TASK_TYPES = Set.of(
+            "LEDGER_BALANCE", "TX_ENTRY", "ACCOUNT_LEDGER", "BUSINESS_LEDGER", "BANK", "CHAIN", "ALL");
 
     private final JdbcTemplate jdbc;
 
@@ -31,11 +38,15 @@ public class ReconciliationService {
 
     @Transactional
     public Map<String, Object> createTask(String taskType, Long legalEntityId, String currency, String businessDate) {
+        String type = taskType == null ? "" : taskType.toUpperCase();
+        if (!TASK_TYPES.contains(type)) {
+            throw new BizException("TASK_TYPE_UNSUPPORTED", "不支持的对账类型: " + taskType);
+        }
         String taskNo = IdGen.no("RCN");
         jdbc.update("INSERT INTO reconciliation_task (task_no, task_type, legal_entity_id, currency, business_date, "
                         + "source_system, target_system, status, created_at) "
                         + "VALUES (?, ?, ?, ?, ?, 'MULTI_SOURCE', 'LEDGER', 'CREATED', NOW(3))",
-                taskNo, taskType, legalEntityId, currency, businessDate);
+                taskNo, type, legalEntityId, currency, businessDate);
         return task(taskNo);
     }
 
@@ -46,22 +57,64 @@ public class ReconciliationService {
         jdbc.update("DELETE FROM reconciliation_difference WHERE task_id = ?", taskId);
         jdbc.update("UPDATE reconciliation_task SET status = 'RUNNING', started_at = NOW(3) WHERE id = ?", taskId);
         String type = String.valueOf(task.get("task_type"));
+        if (!TASK_TYPES.contains(type)) {
+            throw new BizException("TASK_TYPE_UNSUPPORTED", "不支持的对账类型: " + type);
+        }
+        boolean all = "ALL".equals(type);
         List<Diff> diffs = new ArrayList<>();
-        if ("ALL".equals(type) || "LEDGER_BALANCE".equals(type)) {
+        int checks = 0;
+        int matchedChecks = 0;
+        int before;
+
+        if (all || "LEDGER_BALANCE".equals(type)) {
+            before = diffs.size();
             checkLedgerBalance(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
         }
-        if ("ALL".equals(type) || "TX_ENTRY".equals(type)) {
+        if (all || "TX_ENTRY".equals(type)) {
+            before = diffs.size();
             checkTransactionEntry(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
         }
-        if ("ALL".equals(type) || "ACCOUNT_LEDGER".equals(type)) {
+        if (all || "ACCOUNT_LEDGER".equals(type)) {
+            before = diffs.size();
             checkAccountLedger(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
         }
-        if ("ALL".equals(type) || "BUSINESS_LEDGER".equals(type)) {
+        if (all || "BUSINESS_LEDGER".equals(type)) {
+            before = diffs.size();
             checkBusinessLedger(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
         }
-        if ("ALL".equals(type) || "BANK".equals(type)) {
+        if (all || "BANK".equals(type)) {
+            before = diffs.size();
             checkUnmatchedExternal(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
         }
+        if (all || "CHAIN".equals(type)) {
+            before = diffs.size();
+            checkChainBalance(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
+        }
+
         for (Diff diff : diffs) {
             BigDecimal difference = diff.expected() != null && diff.actual() != null
                     ? diff.actual().subtract(diff.expected()) : null;
@@ -71,9 +124,9 @@ public class ReconciliationService {
                     IdGen.no("DIF"), taskId, diff.type(), diff.severity(), diff.businessNo(), diff.currency(),
                     diff.expected(), diff.actual(), difference, "对账引擎自动发现");
         }
-        jdbc.update("UPDATE reconciliation_task SET status = 'COMPLETED', total_count = ?, matched_count = 0, "
+        jdbc.update("UPDATE reconciliation_task SET status = 'COMPLETED', total_count = ?, matched_count = ?, "
                         + "unmatched_count = ?, difference_count = ?, finished_at = NOW(3) WHERE id = ?",
-                diffs.size(), diffs.size(), diffs.size(), taskId);
+                checks, matchedChecks, checks - matchedChecks, diffs.size(), taskId);
         return task(taskNo);
     }
 
@@ -92,8 +145,8 @@ public class ReconciliationService {
     }
 
     public List<Map<String, Object>> tasks() {
-        return jdbc.queryForList("SELECT task_no, task_type, status, total_count, difference_count, created_at "
-                + "FROM reconciliation_task ORDER BY id DESC LIMIT 100");
+        return jdbc.queryForList("SELECT task_no, task_type, status, total_count, matched_count, unmatched_count, "
+                + "difference_count, created_at FROM reconciliation_task ORDER BY id DESC LIMIT 100");
     }
 
     public List<Map<String, Object>> differences(String taskNo) {
@@ -184,6 +237,26 @@ public class ReconciliationService {
                     String.valueOf(row.get("authorization_no")), String.valueOf(row.get("billing_currency")),
                     null, dec(row.get("captured_amount"))));
         }
+        List<Map<String, Object>> depositRows = jdbc.queryForList(
+                "SELECT d.deposit_no, am.asset_code, d.amount FROM deposit_order d "
+                        + "JOIN asset_master am ON am.id = d.asset_id WHERE d.status = 'CREDITED' "
+                        + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction t "
+                        + "  WHERE t.business_type = 'CHAIN_DEPOSIT' AND t.business_no = d.deposit_no)");
+        for (Map<String, Object> row : depositRows) {
+            diffs.add(new Diff("CHAIN_DEPOSIT_WITHOUT_LEDGER", "ERROR",
+                    String.valueOf(row.get("deposit_no")), String.valueOf(row.get("asset_code")),
+                    null, dec(row.get("amount"))));
+        }
+        List<Map<String, Object>> withdrawalRows = jdbc.queryForList(
+                "SELECT w.withdrawal_no, am.asset_code, w.amount FROM withdrawal_order w "
+                        + "JOIN asset_master am ON am.id = w.asset_id WHERE w.status = 'CONFIRMED' "
+                        + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction t "
+                        + "  WHERE t.business_type = 'CHAIN_WITHDRAWAL' AND t.business_no = w.withdrawal_no)");
+        for (Map<String, Object> row : withdrawalRows) {
+            diffs.add(new Diff("CHAIN_WITHDRAWAL_WITHOUT_LEDGER", "ERROR",
+                    String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                    null, dec(row.get("amount"))));
+        }
     }
 
     private void checkUnmatchedExternal(List<Diff> diffs) {
@@ -194,6 +267,58 @@ public class ReconciliationService {
             diffs.add(new Diff("EXTERNAL_UNMATCHED", "WARN", String.valueOf(row.get("external_transaction_id")),
                     String.valueOf(row.get("currency")), dec(row.get("amount")), BigDecimal.ZERO));
         }
+    }
+
+    /**
+     * 链上地址勾稽：平台登记地址（wallet_address）的净余额应等于 1002 链上钱包资产账务净额。
+     *
+     * <p>流入按金额计，流出按金额 + 网络手续费计，与提币确认时贷记 1002 的口径一致。
+     * 归集发生在两个平台地址之间，净影响为 0。</p>
+     */
+    private void checkChainBalance(List<Diff> diffs) {
+        Map<String, BigDecimal> ledger = new LinkedHashMap<>();
+        List<Map<String, Object>> ledgerRows = jdbc.queryForList(
+                "SELECT la.currency, la.network, SUM(lb.debit_total - lb.credit_total) AS net "
+                        + "FROM ledger_account la JOIN ledger_account_balance lb ON lb.ledger_account_id = la.id "
+                        + "AND lb.currency = la.currency AND lb.network = la.network "
+                        + "WHERE la.subject_id = 1002 GROUP BY la.currency, la.network");
+        for (Map<String, Object> row : ledgerRows) {
+            ledger.put(key(row.get("currency"), row.get("network")), dec(row.get("net")));
+        }
+        List<Map<String, Object>> chainRows = jdbc.queryForList(
+                "SELECT t.chain_id, am.asset_code, "
+                        + "SUM(CASE WHEN wa_in.address IS NOT NULL THEN t.amount ELSE 0 END) "
+                        + "- SUM(CASE WHEN wa_out.address IS NOT NULL THEN t.amount + t.fee_amount ELSE 0 END) "
+                        + "AS chain_net "
+                        + "FROM blockchain_transaction t JOIN asset_master am ON am.id = t.asset_id "
+                        + "LEFT JOIN (SELECT DISTINCT chain_id, address FROM wallet_address) wa_in "
+                        + "  ON wa_in.chain_id = t.chain_id AND wa_in.address = t.to_address "
+                        + "LEFT JOIN (SELECT DISTINCT chain_id, address FROM wallet_address) wa_out "
+                        + "  ON wa_out.chain_id = t.chain_id AND wa_out.address = t.from_address "
+                        + "WHERE t.status = 'CONFIRMED' GROUP BY t.chain_id, am.asset_code");
+        for (Map<String, Object> row : chainRows) {
+            String chainId = String.valueOf(row.get("chain_id"));
+            String currency = String.valueOf(row.get("asset_code"));
+            String key = key(currency, chainId);
+            BigDecimal expected = ledger.containsKey(key) ? ledger.remove(key) : BigDecimal.ZERO;
+            BigDecimal actual = dec(row.get("chain_net"));
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + chainId,
+                        currency, expected, actual));
+            }
+        }
+        for (Map.Entry<String, BigDecimal> entry : ledger.entrySet()) {
+            if (entry.getValue().signum() == 0) {
+                continue;
+            }
+            String[] parts = entry.getKey().split("\\|", 2);
+            diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + parts[1],
+                    parts[0], entry.getValue(), BigDecimal.ZERO));
+        }
+    }
+
+    private String key(Object currency, Object network) {
+        return currency + "|" + network;
     }
 
     private BigDecimal dec(Object value) {

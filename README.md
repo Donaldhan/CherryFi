@@ -175,7 +175,7 @@ Ledger 用户总负债 = 可用资金负债 + 冻结资金负债
 
 | 表 | 说明 |
 | --- | --- |
-| `wallet` / `wallet_address` | 热/温/冷钱包与充值地址；演示环境不生成真实地址，归集使用约定地址串（`MOCK-DEPOSIT-*`、`MOCK-HOT-WALLET-*`） |
+| `wallet` / `wallet_address` | 热/温/冷钱包与地址归属登记；充值地址自动登记为 `DEPOSIT`，热钱包/归集地址登记为 `SWEEP`，用于 `CHAIN` 对账 |
 | `blockchain_transaction` | 链上原始交易，`(chain_id, tx_hash, event_index)` 唯一 |
 | `blockchain_event` | 标准化事件，与上表同键，`event_type` 区分原生/Token 转账 |
 | `deposit_order` | 充值订单，状态 `DETECTED → CONFIRMING → CONFIRMED → CREDITED` |
@@ -304,14 +304,20 @@ WHERE account_id = ? AND asset_id = ?
 
 ### 4.5 对账
 
-`ReconciliationService` 内置以下检查：
+`ReconciliationService` 支持 6 类检查，`ALL` 表示全部执行；未知类型直接返回 `TASK_TYPE_UNSUPPORTED`：
 
-1. 借贷平衡（按交易、币种）。
-2. POSTED 交易是否缺分录、是否存在孤立分录。
-3. 账务余额快照与分录汇总是否一致。
-4. 账户余额与账务用户负债（`2001 + 2003`）是否一致。
-5. 支付成功但未记账、卡已清算但无 COMMIT 账务。
-6. 外部流水未匹配。
+| 类型 | 检查内容 |
+| --- | --- |
+| `LEDGER_BALANCE` | 账务余额快照与分录汇总是否一致（按账户 + 币种 + 网络） |
+| `TX_ENTRY` | `POSTED` 交易是否缺分录、是否存在孤立分录 |
+| `ACCOUNT_LEDGER` | 账户余额与账务用户负债（`2001 + 2003`）是否一致 |
+| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录 |
+| `BANK` | 外部流水 `PENDING` 未匹配 |
+| `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
+
+`CHAIN` 口径：平台地址流入按金额、流出按 `金额 + 网络手续费` 计，与提币贷记 1002 的口径一致；归集发生在两个平台地址之间，净影响为 0。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。
+
+任务统计口径：`total_count` 为实际执行的检查项数，`matched_count` 为无差异的检查项数，`unmatched_count` 为有差异的检查项数，`difference_count` 为差异明细条数。
 
 差异只记录、不直接修改历史分录；金额调整必须通过新的账务交易完成。
 
@@ -419,7 +425,7 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
-- 全量对账差异数为 0；
+- 全量对账执行 6 类检查、差异数为 0，`CHAIN` 对账差异为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
 - SQL 层 18 项不变量全部为 0。
 
@@ -480,7 +486,7 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 本期明确不包含：
 
 - 真实银行、卡组织、Processor、区块链节点、MPC/HSM、KMS 对接：银行/卡/链均以 Mock 适配器代替，链上充值通过 `/custody/deposits/mock` 模拟已确认事件。
-- 链上提币的签名、广播、确认以 `/custody/withdrawals/*` 模拟；钱包归集以 `/custody/sweeps` 模拟链上划转（不记账）。真实节点监听、地址分配、托管钱包与归集调度未实现，`wallet*` 仅保留表结构。
+- 链上提币的签名、广播、确认以 `/custody/withdrawals/*` 模拟；钱包归集以 `/custody/sweeps` 模拟链上划转（不记账）。`wallet*` 由 Mock 自动登记平台地址（`DEPOSIT/SWEEP`）用于 `CHAIN` 对账，真实节点监听、地址分配、托管钱包与归集调度未实现。
 - 真实 Kafka 集群（Outbox 表 + 日志发布器，接口保持可替换）。
 - 完整 KYC/KYB/AML/制裁筛查流程。
 - Exchange 的报价、成交、做市商对接。

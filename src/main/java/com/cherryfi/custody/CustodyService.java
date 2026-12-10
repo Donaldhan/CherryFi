@@ -8,6 +8,7 @@ import java.math.BigDecimal;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -74,6 +75,8 @@ public class CustodyService {
         String depositNo = IdGen.no("CHD");
         String to = toAddress == null || toAddress.isBlank() ? "MOCK-DEPOSIT-" + accountId : toAddress;
         String eventType = hasContractAddress(assetId) ? "TOKEN_TRANSFER" : "NATIVE_TRANSFER";
+        // 充值地址由平台控制，登记后可参与 CHAIN 对账勾稽
+        ensurePlatformAddress(chainId, assetId, to, "DEPOSIT");
 
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
@@ -208,6 +211,7 @@ public class CustodyService {
         String currency = String.valueOf(order.get("asset_code"));
 
         fundsService.commit(String.valueOf(order.get("hold_no")), total, "CHAIN-WD-COMMIT:" + withdrawalNo, "1002");
+        ensurePlatformAddress(chainId, assetId, "MOCK-HOT-WALLET-" + chainId, "SWEEP");
 
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
@@ -293,6 +297,9 @@ public class CustodyService {
                     "归集金额超过地址余额: 余额=" + fromBalance + ", 请求=" + amount);
         }
         String eventType = hasContractAddress(assetId) ? "TOKEN_TRANSFER" : "NATIVE_TRANSFER";
+        // 归集双方均为平台地址，登记后地址余额可参与 CHAIN 对账
+        ensurePlatformAddress(chainId, assetId, fromAddress, "SWEEP");
+        ensurePlatformAddress(chainId, assetId, toAddress, "SWEEP");
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
                         + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0, ?, 'CONFIRMED', NOW(3), NOW(3))",
@@ -354,6 +361,40 @@ public class CustodyService {
         accountService.requireActiveAccount(accountId);
         accountService.requireAssetOpen(accountId, assetId);
         return asset;
+    }
+
+    /**
+     * 登记平台控制的链上地址，作为 CHAIN 对账的地址归属来源。
+     * 重复登记幂等，地址唯一性由查询 + 唯一键兜底。
+     */
+    private void ensurePlatformAddress(String chainId, long assetId, String address, String addressType) {
+        Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM wallet_address "
+                + "WHERE chain_id = ? AND address = ? AND memo_tag IS NULL", Integer.class, chainId, address);
+        if (exists != null && exists > 0) {
+            return;
+        }
+        String walletNo = "MW-" + addressType + "-" + chainId + "-" + assetId;
+        List<Long> walletIds = jdbc.queryForList("SELECT id FROM wallet WHERE wallet_no = ?", Long.class, walletNo);
+        Long walletId;
+        if (!walletIds.isEmpty()) {
+            walletId = walletIds.get(0);
+        } else {
+            try {
+                jdbc.update("INSERT INTO wallet (wallet_no, wallet_type, chain_id, asset_id, custody_provider, "
+                                + "status, created_at, updated_at) VALUES (?, ?, ?, ?, 'MOCK', 'ACTIVE', NOW(3), NOW(3))",
+                        walletNo, addressType, chainId, assetId);
+            } catch (DuplicateKeyException ignore) {
+                // 并发登记，钱包已存在
+            }
+            walletId = jdbc.queryForObject("SELECT id FROM wallet WHERE wallet_no = ?", Long.class, walletNo);
+        }
+        try {
+            jdbc.update("INSERT INTO wallet_address (wallet_id, chain_id, address, memo_tag, address_type, status, "
+                            + "created_at) VALUES (?, ?, ?, NULL, ?, 'ACTIVE', NOW(3))",
+                    walletId, chainId, address, addressType);
+        } catch (DuplicateKeyException ignore) {
+            // 地址已登记
+        }
     }
 
     /**
