@@ -18,9 +18,33 @@ import org.springframework.web.bind.annotation.RestController;
 public class PaymentController {
 
     private final PaymentService paymentService;
+    private final QrPaymentService qrPaymentService;
 
-    public PaymentController(PaymentService paymentService) {
+    public PaymentController(PaymentService paymentService, QrPaymentService qrPaymentService) {
         this.paymentService = paymentService;
+        this.qrPaymentService = qrPaymentService;
+    }
+
+    @PostMapping("/qr/orders")
+    public Map<String, Object> createQrOrder(@RequestBody Map<String, Object> body) {
+        Long merchantId = body.get("merchantId") == null ? null : Req.lng(body, "merchantId");
+        return qrPaymentService.createOrder(
+                merchantId,
+                Req.str(body, "merchantName"),
+                Req.lng(body, "assetId"),
+                Req.dec(body, "amount"),
+                Req.strOr(body, "legalEntity", "US_ENTITY"),
+                Req.str(body, "idempotencyKey"));
+    }
+
+    @PostMapping("/qr/orders/{qrNo}/pay")
+    public Map<String, Object> payQrOrder(@PathVariable String qrNo, @RequestBody Map<String, Object> body) {
+        return qrPaymentService.pay(qrNo, Req.lng(body, "payerAccountId"));
+    }
+
+    @GetMapping("/qr/orders/{qrNo}")
+    public Map<String, Object> qrOrder(@PathVariable String qrNo) {
+        return qrPaymentService.order(qrNo);
     }
 
     @PostMapping("/deposits")

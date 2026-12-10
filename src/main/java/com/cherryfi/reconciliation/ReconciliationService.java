@@ -410,6 +410,42 @@ public class ReconciliationService {
                     "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
                     String.valueOf(row.get("asset_code")), null, dec(row.get("gas_fee_amount"))));
         }
+        List<Map<String, Object>> qrRows = jdbc.queryForList(
+                "SELECT q.qr_no, q.currency, q.amount FROM qr_payment_order q WHERE q.status = 'PAID' "
+                        + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction t WHERE t.business_type = 'QR_PAYMENT' "
+                        + "  AND t.business_no = q.qr_no)");
+        for (Map<String, Object> row : qrRows) {
+            diffs.add(new Diff("QR_PAYMENT_WITHOUT_LEDGER", "ERROR",
+                    String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
+                    null, dec(row.get("amount"))));
+        }
+        List<Map<String, Object>> qrAmountRows = jdbc.queryForList(
+                "SELECT q.qr_no, q.currency, q.amount, "
+                        + "COALESCE((SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount "
+                        + "  ELSE -e.amount END) FROM ledger_entry e JOIN ledger_account la "
+                        + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'QR_PAYMENT' "
+                        + "  AND e.business_no = q.qr_no AND la.subject_id = 2002), 0) AS merchant_amount "
+                        + "FROM qr_payment_order q WHERE q.status = 'PAID'");
+        for (Map<String, Object> row : qrAmountRows) {
+            BigDecimal expected = dec(row.get("amount"));
+            BigDecimal actual = dec(row.get("merchant_amount"));
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("QR_PAYMENT_AMOUNT_MISMATCH", "ERROR",
+                        String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
+                        expected, actual));
+            }
+        }
+        List<Map<String, Object>> qrCurrencyRows = jdbc.queryForList(
+                "SELECT DISTINCT q.qr_no, q.currency, q.amount FROM qr_payment_order q "
+                        + "JOIN ledger_entry e ON e.business_type = 'QR_PAYMENT' AND e.business_no = q.qr_no "
+                        + "JOIN ledger_account la ON la.id = e.ledger_account_id AND la.subject_id = 2002 "
+                        + "WHERE q.status = 'PAID' "
+                        + "  AND (e.currency <> q.currency OR e.network <> q.network)");
+        for (Map<String, Object> row : qrCurrencyRows) {
+            diffs.add(new Diff("QR_PAYMENT_CURRENCY_MISMATCH", "ERROR",
+                    String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
+                    null, dec(row.get("amount"))));
+        }
     }
 
     private void checkUnmatchedExternal(List<Diff> diffs) {

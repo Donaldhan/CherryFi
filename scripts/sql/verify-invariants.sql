@@ -292,3 +292,46 @@ WHERE t.status = 'CONFIRMED'
         AND la.subject_id = 5002
         AND (e.currency <> gam.asset_code OR e.network <> gam.network)
   );
+
+-- 扫码支付：金额必须大于零，且资产必须为稳定币 USDT/USDC
+SELECT 'qr_payment_amount_bounds' AS check_name, COUNT(*) AS violations
+FROM qr_payment_order q
+JOIN asset_master am ON am.id = q.asset_id
+WHERE q.amount <= 0
+   OR am.asset_type <> 'CRYPTO'
+   OR am.asset_code NOT IN ('USDT', 'USDC');
+
+-- 扫码支付：PAID 订单必须有 QR_PAYMENT 账务交易
+SELECT 'qr_payment_without_ledger' AS check_name, COUNT(*) AS violations
+FROM qr_payment_order q
+WHERE q.status = 'PAID'
+  AND NOT EXISTS (
+      SELECT 1 FROM ledger_transaction t
+      WHERE t.business_type = 'QR_PAYMENT' AND t.business_no = q.qr_no
+  );
+
+-- 扫码支付：2002 商户待结算贷方净额必须等于订单金额
+SELECT 'qr_payment_amount_mismatch' AS check_name, COUNT(*) AS violations
+FROM qr_payment_order q
+WHERE q.status = 'PAID'
+  AND COALESCE((
+      SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END)
+      FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'QR_PAYMENT'
+        AND e.business_no = q.qr_no
+        AND la.subject_id = 2002
+  ), 0) <> q.amount;
+
+-- 扫码支付：分录币种/网络必须与订单资产一致
+SELECT 'qr_payment_currency' AS check_name, COUNT(*) AS violations
+FROM qr_payment_order q
+WHERE q.status = 'PAID'
+  AND EXISTS (
+      SELECT 1 FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'QR_PAYMENT'
+        AND e.business_no = q.qr_no
+        AND la.subject_id = 2002
+        AND (e.currency <> q.currency OR e.network <> q.network)
+  );

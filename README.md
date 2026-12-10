@@ -75,7 +75,7 @@ scripts/
 | Identity & Organization | 用户、企业、成员 | `app_user`、`organization` 等 | 否 |
 | Account & Funds | 账户主体、账户资产、余额投影、冻结、资金生命周期 | `account*`、`funds_operation` | **是，唯一入口** |
 | Ledger | 复式记账、科目、分录、账务余额、冲正 | `ledger_*` | 维护账务余额 |
-| Payment Core | 支付订单、渠道尝试、回调、退款 | `payment_*`、`refund_order` | 否，通过 Funds |
+| Payment Core | 支付订单、渠道尝试、回调、退款、稳定币扫码支付 | `payment_*`、`refund_order`、`qr_payment_order` | 否，通过 Funds |
 | Card Issuing | 卡产品、卡账户、授权、清算、退款、拒付 | `card_*` | 否，通过 Funds |
 | Treasury | 平台实际资金账户、头寸、结算、外部流水 | `treasury_*`、`settlement_order`、`external_*` | 维护平台资金视图 |
 | Reconciliation | 业务、账务、账户、外部多维对账与差异 | `reconciliation_*` | 否，只发现差异 |
@@ -161,7 +161,7 @@ Ledger 用户总负债 = 可用资金负债 + 冻结资金负债
 
 ### 3.4 支付与卡
 
-- `payment_order`：支付业务事实；`payment_attempt`：一次渠道执行；`payment_channel_event`：回调事件。
+- `payment_order`：支付业务事实；`payment_attempt`：一次渠道执行；`payment_channel_event`：回调事件；`qr_payment_order`：稳定币扫码收款码与支付单。
 - 支付状态、资金状态、账务状态、外部执行状态相互独立；`UNKNOWN ≠ FAILED`。
 - `card_authorization`：授权只冻结；`card_clearing`：清算才实际扣款；`card_refund`、`card_chargeback` 独立关联原始交易。
 
@@ -268,6 +268,26 @@ Gas 与归集资产通常是不同币种（USDC-ERC20 归集消耗 ETH），因�
 
 由于只做用户可用负债的账户间重分类，**客户总负债不变**，交易账户余额立即可以参与冻结/扣款。`GET /accounts/{id}/trading-summary` 返回按资产聚合的可用/冻结/总额；不做跨资产折算，因此没有统一购买力、保证金率或风险度。
 
+### 3.8 稳定币扫码支付（Mock）
+
+`qr_payment_order` 表示商户收款码与用户扫码支付，仅支持稳定币 `USDT` / `USDC`（其他资产返回 `QR_ASSET_UNSUPPORTED`）：
+
+| 表 | 说明 |
+| --- | --- |
+| `qr_payment_order` | 收款码/支付单，状态 `CREATED → PAID`（`EXPIRED` 预留）；`idempotency_key` 唯一约束用于创建幂等，`ledger_transaction_no` 回填账务交易 |
+
+支付流程：
+
+```text
+POST /payments/qr/orders            创建收款码（校验资产为 USDT/USDC 稳定币）
+POST /payments/qr/orders/{qrNo}/pay 扫码支付（payerAccountId 扣减可用余额）
+  1. 订单条件更新 CREATED → PAID（同一收款码只会成功扣款一次）
+  2. Funds.debit：借 2001 用户可用资金负债 / 贷 2002 商户待结算负债
+  3. 回填 ledger_transaction_no 与 paid_at
+```
+
+扫码支付属于**平台内负债转移**：稳定币先通过链上充值进入用户可用余额，扫码时只在 `2001 → 2002` 之间重分类，不产生链上交易，也不改变 `1002 链上钱包资产`，因此不进入 `CHAIN` 对账口径。已支付订单重复调用返回原结果（`idempotent=true`），不重复扣款；余额不足时事务整体回滚，订单仍为 `CREATED`。
+
 ---
 
 ## 4. 关键实现说明
@@ -333,7 +353,7 @@ WHERE account_id = ? AND asset_id = ?
 | `LEDGER_BALANCE` | 账务余额快照与分录汇总是否一致（按账户 + 币种 + 网络） |
 | `TX_ENTRY` | `POSTED` 交易是否缺分录、是否存在孤立分录 |
 | `ACCOUNT_LEDGER` | 账户余额与账务用户负债（`2001 + 2003`）是否一致 |
-| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录；并校验手续费/提币 Gas/归集 Gas 的**分录金额与单据金额一致**、**分录币种与网络同资产定义一致** |
+| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录、扫码支付 `PAID` 无 `QR_PAYMENT` 交易；并校验手续费/提币 Gas/归集 Gas/扫码支付的**分录金额与单据金额一致**、**分录币种与网络同资产定义一致** |
 | `BANK` | 外部流水 `PENDING` 未匹配 |
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
 | `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
@@ -386,6 +406,8 @@ WHERE account_id = ? AND asset_id = ?
 | POST | `/ledger/transactions/{transactionNo}/reverse` | 冲正 |
 | POST | `/payments/deposits`、`/payments/withdrawals` | 创建入金/出金订单 |
 | POST | `/payments/{paymentNo}/confirm`、`/settle`、`/refunds` | 确认入金、出金结算、退款 |
+| POST | `/payments/qr/orders`、`/payments/qr/orders/{qrNo}/pay` | 创建稳定币收款码、扫码支付 |
+| GET | `/payments/qr/orders/{qrNo}` | 扫码支付单详情 |
 | POST | `/payments/callbacks` | 渠道回调（去重） |
 | POST | `/cards/accounts`、`/cards` | 创建卡账户、卡片 |
 | POST | `/cards/authorizations`、`.../clearing`、`.../refunds`、`.../reversal` | 授权、清算、退款、撤销 |
@@ -451,11 +473,13 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 链上提币 Gas（跨币种）：ETH 扣减、`借 5002 / 贷 1002` 费用分录、手续费与 Gas 分开记账；
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
 - 归集 Gas（跨币种）：ETH 余额扣减、`借 5002 / 贷 1002` 费用分录、本金不改变 `1002` USDC 总额、重复归集不重复扣 Gas、缺失 `gasAssetId` 被拒绝；
+- USDT（ERC20）链上充值、提币（手续费 USDT + Gas ETH）、归集（含跨币种 Gas）：口径与 USDC 一致，`1002 USDT` 独立勾稽；
+- USDT 扫码支付：USDT/USDC 收款码创建、支付后 `2001 → 2002`、重复支付幂等、余额不足整体回滚、法币扫码被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账执行 8 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 31 项不变量全部为 0（含手续费/Gas 分录金额与币种绑定校验）。
+- SQL 层 35 项不变量全部为 0（含手续费/Gas/扫码支付的分录金额与币种绑定校验）。
 
 链上充值示例：
 
