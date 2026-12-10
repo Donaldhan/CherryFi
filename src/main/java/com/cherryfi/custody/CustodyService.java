@@ -1,5 +1,22 @@
 package com.cherryfi.custody;
 
+import com.cherryfi.common.constant.IdPrefix;
+import com.cherryfi.common.constant.LedgerImpact;
+
+import com.cherryfi.common.constant.ChainStatus;
+
+import com.cherryfi.common.constant.AssetType;
+import com.cherryfi.common.constant.BusinessType;
+import com.cherryfi.common.constant.ChainEventType;
+import com.cherryfi.common.constant.DefaultValue;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.HolderType;
+import com.cherryfi.common.constant.IdempotencyKeyPrefix;
+import com.cherryfi.common.constant.MockConstant;
+import com.cherryfi.common.constant.SubjectCode;
+import com.cherryfi.common.constant.WalletAddressType;
+import com.cherryfi.common.constant.WithdrawalStatus;
+
 import com.cherryfi.account.AccountService;
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
@@ -29,8 +46,6 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class CustodyService {
-
-    private static final int MOCK_CONFIRMATIONS = 12;
 
     private final JdbcTemplate jdbc;
     private final AccountService accountService;
@@ -66,22 +81,22 @@ public class CustodyService {
         if (!existing.isEmpty()) {
             Map<String, Object> result = new LinkedHashMap<>(existing.get(0));
             result.put("idempotent", true);
-            result.put("ledgerTransactionNo", ledgerNoOf("CHAIN_DEPOSIT", String.valueOf(result.get("deposit_no"))));
+            result.put("ledgerTransactionNo", ledgerNoOf(BusinessType.CHAIN_DEPOSIT.code(), String.valueOf(result.get("deposit_no"))));
             return result;
         }
 
         Map<String, Object> account = accountService.accountRow(accountId);
         long userId = ((Number) account.get("holder_id")).longValue();
-        String depositNo = IdGen.no("CHD");
-        String to = toAddress == null || toAddress.isBlank() ? "MOCK-DEPOSIT-" + accountId : toAddress;
-        String eventType = hasContractAddress(assetId) ? "TOKEN_TRANSFER" : "NATIVE_TRANSFER";
+        String depositNo = IdGen.no(IdPrefix.CHAIN_DEPOSIT.code());
+        String to = toAddress == null || toAddress.isBlank() ? MockConstant.DEPOSIT_ADDRESS_PREFIX + accountId : toAddress;
+        String eventType = hasContractAddress(assetId) ? ChainEventType.TOKEN_TRANSFER.code() : ChainEventType.NATIVE_TRANSFER.code();
         // 充值地址由平台控制，登记后可参与 CHAIN 对账勾稽
-        ensurePlatformAddress(chainId, assetId, to, "DEPOSIT");
+        ensurePlatformAddress(chainId, assetId, to, WalletAddressType.DEPOSIT.code());
 
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
                         + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONFIRMED', NOW(3), NOW(3))",
-                chainId, txHash, eventIndex, blockNumber, fromAddress, to, assetId, amount, MOCK_CONFIRMATIONS);
+                chainId, txHash, eventIndex, blockNumber, fromAddress, to, assetId, amount, MockConstant.CONFIRMATIONS);
         jdbc.update("INSERT INTO blockchain_event (chain_id, tx_hash, event_index, event_type, asset_id, "
                         + "from_address, to_address, amount, block_number, confirmation_status, created_at) "
                         + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3))",
@@ -89,20 +104,20 @@ public class CustodyService {
         jdbc.update("INSERT INTO deposit_order (deposit_no, user_id, account_id, asset_id, wallet_address_id, "
                         + "chain_id, tx_hash, event_index, amount, confirmation_count, status, created_at, updated_at) "
                         + "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'CREDITED', NOW(3), NOW(3))",
-                depositNo, userId, accountId, assetId, chainId, txHash, eventIndex, amount, MOCK_CONFIRMATIONS);
+                depositNo, userId, accountId, assetId, chainId, txHash, eventIndex, amount, MockConstant.CONFIRMATIONS);
 
         // 链上资产入账：借 1002 链上钱包资产，贷用户可用资金负债 2001
-        fundsService.credit(accountId, assetId, amount, "CHAIN_DEPOSIT", depositNo,
-                "CHAIN-DEP:" + chainId + ":" + txHash + ":" + eventIndex, "1002");
+        fundsService.credit(accountId, assetId, amount, BusinessType.CHAIN_DEPOSIT.code(), depositNo,
+                IdempotencyKeyPrefix.CHAIN_DEPOSIT.code() + chainId + ":" + txHash + ":" + eventIndex, SubjectCode.CHAIN_WALLET_ASSET.code());
         // 同步一条外部流水，链上充值在 BANK/CHAIN 维度可直接匹配
         jdbc.update("INSERT INTO external_transaction (institution_code, external_transaction_id, transaction_type, "
                         + "direction, currency, amount, fee_amount, payment_reference, transaction_time, reconcile_status, "
                         + "created_at) VALUES (?, ?, 'CHAIN_DEPOSIT', 'CREDIT', ?, ?, 0, ?, NOW(3), 'MATCHED', NOW(3))",
-                "CHAIN_" + chainId, chainId + ":" + txHash + ":" + eventIndex, currency, amount, depositNo);
+                MockConstant.CHAIN_INSTITUTION_PREFIX + chainId, chainId + ":" + txHash + ":" + eventIndex, currency, amount, depositNo);
 
         Map<String, Object> result = deposit(depositNo);
         result.put("idempotent", false);
-        result.put("ledgerTransactionNo", ledgerNoOf("CHAIN_DEPOSIT", depositNo));
+        result.put("ledgerTransactionNo", ledgerNoOf(BusinessType.CHAIN_DEPOSIT.code(), depositNo));
         return result;
     }
 
@@ -111,7 +126,7 @@ public class CustodyService {
                 "SELECT d.*, am.asset_code, am.network FROM deposit_order d JOIN asset_master am ON am.id = d.asset_id "
                         + "WHERE d.deposit_no = ?", depositNo);
         if (rows.isEmpty()) {
-            throw new BizException("DEPOSIT_NOT_FOUND", "充值订单不存在: " + depositNo);
+            throw new BizException(ErrorCode.DEPOSIT_NOT_FOUND, "充值订单不存在: " + depositNo);
         }
         return new LinkedHashMap<>(rows.get(0));
     }
@@ -138,7 +153,7 @@ public class CustodyService {
                                                 String chainId, String toAddress, BigDecimal gasFeeAmount,
                                                 Long gasAssetId, String gasPayerAddress, String idempotencyKey) {
         Map<String, Object> asset = requireChainAccount(accountId, assetId, chainId);
-        String holdKey = "CHAIN-WD-HOLD:" + idempotencyKey;
+        String holdKey = IdempotencyKeyPrefix.CHAIN_WITHDRAWAL_HOLD.code() + idempotencyKey;
         List<Map<String, Object>> existingOps = jdbc.queryForList(
                 "SELECT business_no FROM funds_operation WHERE idempotency_key = ?", holdKey);
         if (!existingOps.isEmpty()) {
@@ -149,23 +164,23 @@ public class CustodyService {
 
         BigDecimal gasFee = gasFeeAmount == null ? BigDecimal.ZERO : gasFeeAmount;
         if (gasFee.signum() < 0) {
-            throw new BizException("INVALID_GAS_FEE", "Gas 费用不能为负数");
+            throw new BizException(ErrorCode.INVALID_GAS_FEE, "Gas 费用不能为负数");
         }
         String gasPayer = null;
         if (gasFee.signum() > 0) {
             if (gasAssetId == null) {
-                throw new BizException("GAS_ASSET_REQUIRED", "支付 Gas 时必须指定 gasAssetId");
+                throw new BizException(ErrorCode.GAS_ASSET_REQUIRED, "支付 Gas 时必须指定 gasAssetId");
             }
             requireChainAsset(gasAssetId, chainId);
             gasPayer = gasPayerAddress == null || gasPayerAddress.isBlank()
-                    ? "MOCK-HOT-WALLET-" + chainId : gasPayerAddress;
+                    ? MockConstant.HOT_WALLET_PREFIX + chainId : gasPayerAddress;
         }
 
         Map<String, Object> account = accountService.accountRow(accountId);
         long userId = ((Number) account.get("holder_id")).longValue();
-        String withdrawalNo = IdGen.no("CWD");
+        String withdrawalNo = IdGen.no(IdPrefix.CHAIN_WITHDRAWAL.code());
         BigDecimal total = amount.add(feeAmount);
-        Map<String, Object> hold = fundsService.hold(accountId, assetId, "CHAIN_WITHDRAWAL", withdrawalNo,
+        Map<String, Object> hold = fundsService.hold(accountId, assetId, BusinessType.CHAIN_WITHDRAWAL.code(), withdrawalNo,
                 total, holdKey);
         jdbc.update("INSERT INTO withdrawal_order (withdrawal_no, user_id, account_id, asset_id, chain_id, "
                         + "to_address, amount, fee_amount, gas_asset_id, gas_fee_amount, gas_payer_address, hold_no, "
@@ -187,21 +202,21 @@ public class CustodyService {
     public Map<String, Object> broadcast(String withdrawalNo, String txHash) {
         Map<String, Object> order = withdrawal(withdrawalNo);
         String status = String.valueOf(order.get("status"));
-        if (List.of("BROADCASTED", "CONFIRMED").contains(status)) {
+        if (List.of(WithdrawalStatus.BROADCASTED.code(), WithdrawalStatus.CONFIRMED.code()).contains(status)) {
             if (!txHash.equals(order.get("tx_hash"))) {
-                throw new BizException("WITHDRAWAL_TX_CONFLICT", "提币单已绑定其他链上交易: " + order.get("tx_hash"));
+                throw new BizException(ErrorCode.WITHDRAWAL_TX_CONFLICT, "提币单已绑定其他链上交易: " + order.get("tx_hash"));
             }
             order.put("idempotent", true);
             return order;
         }
-        if (!"FROZEN".equals(status)) {
-            throw new BizException("WITHDRAWAL_STATUS_INVALID", "当前状态不可广播: " + status);
+        if (!WithdrawalStatus.FROZEN.code().equals(status)) {
+            throw new BizException(ErrorCode.WITHDRAWAL_STATUS_INVALID, "当前状态不可广播: " + status);
         }
         int rows = jdbc.update("UPDATE withdrawal_order SET tx_hash = ?, signing_request_id = ?, "
                 + "status = 'BROADCASTED', updated_at = NOW(3) WHERE withdrawal_no = ? AND status = 'FROZEN'",
                 txHash, "SIGN-" + withdrawalNo, withdrawalNo);
         if (rows == 0) {
-            throw new BizException("WITHDRAWAL_STATUS_CONFLICT", "提币单状态已被并发修改");
+            throw new BizException(ErrorCode.WITHDRAWAL_STATUS_CONFLICT, "提币单状态已被并发修改");
         }
         return withdrawal(withdrawalNo);
     }
@@ -212,12 +227,12 @@ public class CustodyService {
     @Transactional
     public Map<String, Object> confirmWithdrawal(String withdrawalNo) {
         Map<String, Object> order = withdrawal(withdrawalNo);
-        if ("CONFIRMED".equals(order.get("status"))) {
+        if (WithdrawalStatus.CONFIRMED.code().equals(order.get("status"))) {
             order.put("idempotent", true);
             return order;
         }
-        if (!"BROADCASTED".equals(order.get("status"))) {
-            throw new BizException("WITHDRAWAL_STATUS_INVALID", "只有已广播的提币单可以确认: " + order.get("status"));
+        if (!WithdrawalStatus.BROADCASTED.code().equals(order.get("status"))) {
+            throw new BizException(ErrorCode.WITHDRAWAL_STATUS_INVALID, "只有已广播的提币单可以确认: " + order.get("status"));
         }
         long accountId = ((Number) order.get("account_id")).longValue();
         long assetId = ((Number) order.get("asset_id")).longValue();
@@ -230,8 +245,8 @@ public class CustodyService {
 
         // 借用户冻结负债(amount+fee) / 贷 1002 本金 / 贷 4002 手续费收入
         fundsService.commitWithFee(String.valueOf(order.get("hold_no")), amount, fee,
-                "CHAIN-WD-COMMIT:" + withdrawalNo, "1002", "4002");
-        ensurePlatformAddress(chainId, assetId, "MOCK-HOT-WALLET-" + chainId, "SWEEP");
+                IdempotencyKeyPrefix.CHAIN_WITHDRAWAL_COMMIT.code() + withdrawalNo, SubjectCode.CHAIN_WALLET_ASSET.code(), SubjectCode.WITHDRAWAL_FEE_REVENUE.code());
+        ensurePlatformAddress(chainId, assetId, MockConstant.HOT_WALLET_PREFIX + chainId, WalletAddressType.SWEEP.code());
 
         Long gasAssetId = order.get("gas_asset_id") == null
                 ? null : ((Number) order.get("gas_asset_id")).longValue();
@@ -241,21 +256,21 @@ public class CustodyService {
                 ? null : String.valueOf(order.get("gas_payer_address"));
         if (gasFee.signum() > 0) {
             // Gas 由平台热钱包以链原生币支付，单独记费用，不占用用户手续费
-            ensurePlatformAddress(chainId, gasAssetId, gasPayer, "SWEEP");
-            fundsService.chargeChainGas("CHAIN_WITHDRAWAL_GAS", withdrawalNo, gasAssetId, gasFee, entity,
-                    "CHAIN-WD-GAS:" + withdrawalNo);
+            ensurePlatformAddress(chainId, gasAssetId, gasPayer, WalletAddressType.SWEEP.code());
+            fundsService.chargeChainGas(BusinessType.CHAIN_WITHDRAWAL_GAS.code(), withdrawalNo, gasAssetId, gasFee, entity,
+                    IdempotencyKeyPrefix.CHAIN_WITHDRAWAL_GAS.code() + withdrawalNo);
         }
 
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, gas_asset_id, gas_fee_amount, gas_payer_address, "
                         + "confirmation_count, status, created_at, updated_at) "
                         + "VALUES (?, ?, 0, NULL, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'CONFIRMED', NOW(3), NOW(3))",
-                chainId, txHash, "MOCK-HOT-WALLET-" + chainId, order.get("to_address"), assetId, amount,
-                gasAssetId, gasFee, gasPayer, MOCK_CONFIRMATIONS);
+                chainId, txHash, MockConstant.HOT_WALLET_PREFIX + chainId, order.get("to_address"), assetId, amount,
+                gasAssetId, gasFee, gasPayer, MockConstant.CONFIRMATIONS);
         jdbc.update("INSERT INTO external_transaction (institution_code, external_transaction_id, transaction_type, "
                         + "direction, currency, amount, fee_amount, payment_reference, transaction_time, reconcile_status, "
                         + "created_at) VALUES (?, ?, 'CHAIN_WITHDRAWAL', 'DEBIT', ?, ?, 0, ?, NOW(3), 'MATCHED', NOW(3))",
-                "CHAIN_" + chainId, chainId + ":" + txHash + ":0", currency, amount, withdrawalNo);
+                MockConstant.CHAIN_INSTITUTION_PREFIX + chainId, chainId + ":" + txHash + ":0", currency, amount, withdrawalNo);
         jdbc.update("UPDATE withdrawal_order SET status = 'CONFIRMED', updated_at = NOW(3) "
                 + "WHERE withdrawal_no = ? AND status = 'BROADCASTED'", withdrawalNo);
         return withdrawal(withdrawalNo);
@@ -267,16 +282,16 @@ public class CustodyService {
     @Transactional
     public Map<String, Object> failWithdrawal(String withdrawalNo) {
         Map<String, Object> order = withdrawal(withdrawalNo);
-        if ("FAILED".equals(order.get("status"))) {
+        if (WithdrawalStatus.FAILED.code().equals(order.get("status"))) {
             order.put("idempotent", true);
             return order;
         }
-        if (!List.of("FROZEN", "BROADCASTED").contains(String.valueOf(order.get("status")))) {
-            throw new BizException("WITHDRAWAL_STATUS_INVALID", "当前状态不可标记失败: " + order.get("status"));
+        if (!List.of(WithdrawalStatus.FROZEN.code(), WithdrawalStatus.BROADCASTED.code()).contains(String.valueOf(order.get("status")))) {
+            throw new BizException(ErrorCode.WITHDRAWAL_STATUS_INVALID, "当前状态不可标记失败: " + order.get("status"));
         }
         BigDecimal total = new BigDecimal(String.valueOf(order.get("amount")))
                 .add(new BigDecimal(String.valueOf(order.get("fee_amount"))));
-        fundsService.release(String.valueOf(order.get("hold_no")), total, "CHAIN-WD-RELEASE:" + withdrawalNo);
+        fundsService.release(String.valueOf(order.get("hold_no")), total, IdempotencyKeyPrefix.CHAIN_WITHDRAWAL_RELEASE.code() + withdrawalNo);
         jdbc.update("UPDATE withdrawal_order SET status = 'FAILED', updated_at = NOW(3) WHERE withdrawal_no = ?",
                 withdrawalNo);
         return withdrawal(withdrawalNo);
@@ -287,7 +302,7 @@ public class CustodyService {
                 "SELECT w.*, am.asset_code, am.network FROM withdrawal_order w JOIN asset_master am ON am.id = w.asset_id "
                         + "WHERE w.withdrawal_no = ?", withdrawalNo);
         if (rows.isEmpty()) {
-            throw new BizException("WITHDRAWAL_NOT_FOUND", "提币订单不存在: " + withdrawalNo);
+            throw new BizException(ErrorCode.WITHDRAWAL_NOT_FOUND, "提币订单不存在: " + withdrawalNo);
         }
         return new LinkedHashMap<>(rows.get(0));
     }
@@ -317,7 +332,7 @@ public class CustodyService {
                                      String txHash, Long blockNumber) {
         Map<String, Object> asset = requireChainAsset(assetId, chainId);
         if (fromAddress.equals(toAddress)) {
-            throw new BizException("INVALID_SWEEP", "归集转出与转入地址不能相同");
+            throw new BizException(ErrorCode.INVALID_SWEEP, "归集转出与转入地址不能相同");
         }
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT * FROM blockchain_transaction WHERE chain_id = ? AND tx_hash = ? AND event_index = 0",
@@ -326,19 +341,19 @@ public class CustodyService {
             Map<String, Object> result = new LinkedHashMap<>(existing.get(0));
             result.put("assetCode", asset.get("asset_code"));
             result.put("idempotent", true);
-            result.put("ledgerImpact", "NONE");
+            result.put("ledgerImpact", LedgerImpact.NONE.code());
             return result;
         }
         BigDecimal gasFee = gasFeeAmount == null ? BigDecimal.ZERO : gasFeeAmount;
         if (gasFee.signum() < 0) {
-            throw new BizException("INVALID_GAS_FEE", "Gas 费用不能为负数");
+            throw new BizException(ErrorCode.INVALID_GAS_FEE, "Gas 费用不能为负数");
         }
         String gasPayer = null;
         String gasCurrency = null;
         String entity = null;
         if (gasFee.signum() > 0) {
             if (gasAssetId == null) {
-                throw new BizException("GAS_ASSET_REQUIRED", "支付 Gas 时必须指定 gasAssetId");
+                throw new BizException(ErrorCode.GAS_ASSET_REQUIRED, "支付 Gas 时必须指定 gasAssetId");
             }
             Map<String, Object> gasAsset = requireChainAsset(gasAssetId, chainId);
             gasCurrency = String.valueOf(gasAsset.get("asset_code"));
@@ -347,19 +362,19 @@ public class CustodyService {
         }
         BigDecimal fromBalance = addressNet(assetId, chainId, fromAddress);
         if (fromBalance.compareTo(amount) < 0) {
-            throw new BizException("SWEEP_EXCEEDED",
+            throw new BizException(ErrorCode.SWEEP_EXCEEDED,
                     "归集金额超过地址余额: 余额=" + fromBalance + ", 请求=" + amount);
         }
-        String eventType = hasContractAddress(assetId) ? "TOKEN_TRANSFER" : "NATIVE_TRANSFER";
+        String eventType = hasContractAddress(assetId) ? ChainEventType.TOKEN_TRANSFER.code() : ChainEventType.NATIVE_TRANSFER.code();
         // 归集双方均为平台地址，登记后地址余额可参与 CHAIN 对账
-        ensurePlatformAddress(chainId, assetId, fromAddress, "SWEEP");
-        ensurePlatformAddress(chainId, assetId, toAddress, "SWEEP");
+        ensurePlatformAddress(chainId, assetId, fromAddress, WalletAddressType.SWEEP.code());
+        ensurePlatformAddress(chainId, assetId, toAddress, WalletAddressType.SWEEP.code());
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, gas_asset_id, gas_fee_amount, gas_payer_address, "
                         + "confirmation_count, status, created_at, updated_at) "
                         + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'CONFIRMED', NOW(3), NOW(3))",
                 chainId, txHash, blockNumber, fromAddress, toAddress, assetId, amount,
-                gasAssetId, gasFee, gasPayer, MOCK_CONFIRMATIONS);
+                gasAssetId, gasFee, gasPayer, MockConstant.CONFIRMATIONS);
         jdbc.update("INSERT INTO blockchain_event (chain_id, tx_hash, event_index, event_type, asset_id, "
                         + "from_address, to_address, amount, block_number, confirmation_status, created_at) "
                         + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3))",
@@ -368,9 +383,9 @@ public class CustodyService {
         String gasLedgerTransactionNo = null;
         if (gasFee.signum() > 0) {
             // Gas 付款地址属于平台，登记后其原生币流出参与 CHAIN 对账
-            ensurePlatformAddress(chainId, gasAssetId, gasPayer, "SWEEP");
-            fundsService.chargeChainGas("CHAIN_SWEEP_GAS", chainId + ":" + txHash, gasAssetId, gasFee, entity,
-                    "CHAIN-SWEEP-GAS:" + chainId + ":" + txHash);
+            ensurePlatformAddress(chainId, gasAssetId, gasPayer, WalletAddressType.SWEEP.code());
+            fundsService.chargeChainGas(BusinessType.CHAIN_SWEEP_GAS.code(), chainId + ":" + txHash, gasAssetId, gasFee, entity,
+                    IdempotencyKeyPrefix.CHAIN_SWEEP_GAS.code() + chainId + ":" + txHash);
             List<String> gasLtx = jdbc.queryForList("SELECT transaction_no FROM ledger_transaction "
                             + "WHERE business_type = 'CHAIN_SWEEP_GAS' AND business_no = ? ORDER BY id DESC LIMIT 1",
                     String.class, chainId + ":" + txHash);
@@ -390,8 +405,8 @@ public class CustodyService {
         result.put("gasFeeAmount", gasFee);
         result.put("gasPayerAddress", gasPayer);
         result.put("gasLedgerTransactionNo", gasLedgerTransactionNo);
-        result.put("status", "CONFIRMED");
-        result.put("ledgerImpact", "NONE");
+        result.put("status", ChainStatus.CONFIRMED.code());
+        result.put("ledgerImpact", LedgerImpact.NONE.code());
         result.put("idempotent", false);
         return result;
     }
@@ -430,8 +445,8 @@ public class CustodyService {
     private Map<String, Object> requireChainAccount(long accountId, long assetId, String chainId) {
         Map<String, Object> asset = requireChainAsset(assetId, chainId);
         Map<String, Object> account = accountService.accountRow(accountId);
-        if (!"USER".equals(String.valueOf(account.get("holder_type")))) {
-            throw new BizException("INVALID_ACCOUNT_HOLDER", "链上业务只能操作用户账户");
+        if (!HolderType.USER.code().equals(String.valueOf(account.get("holder_type")))) {
+            throw new BizException(ErrorCode.INVALID_ACCOUNT_HOLDER, "链上业务只能操作用户账户");
         }
         accountService.requireActiveAccount(accountId);
         accountService.requireAssetOpen(accountId, assetId);
@@ -448,7 +463,7 @@ public class CustodyService {
         if (exists != null && exists > 0) {
             return;
         }
-        String walletNo = "MW-" + addressType + "-" + chainId + "-" + assetId;
+        String walletNo = MockConstant.WALLET_NO_PREFIX + addressType + "-" + chainId + "-" + assetId;
         List<Long> walletIds = jdbc.queryForList("SELECT id FROM wallet WHERE wallet_no = ?", Long.class, walletNo);
         Long walletId;
         if (!walletIds.isEmpty()) {
@@ -479,11 +494,11 @@ public class CustodyService {
         Map<String, Object> asset = accountService.asset(assetId);
         String currency = String.valueOf(asset.get("asset_code"));
         String network = String.valueOf(asset.get("network"));
-        if (!"CRYPTO".equals(String.valueOf(asset.get("asset_type")))) {
-            throw new BizException("CHAIN_ASSET_REQUIRED", "链上业务仅支持数字资产: " + currency);
+        if (!AssetType.CRYPTO.code().equals(String.valueOf(asset.get("asset_type")))) {
+            throw new BizException(ErrorCode.CHAIN_ASSET_REQUIRED, "链上业务仅支持数字资产: " + currency);
         }
         if (!network.equals(chainId)) {
-            throw new BizException("CHAIN_MISMATCH",
+            throw new BizException(ErrorCode.CHAIN_MISMATCH,
                     "资产 " + currency + " 属于网络 " + network + "，与请求的 " + chainId + " 不一致");
         }
         return asset;
@@ -493,11 +508,11 @@ public class CustodyService {
      * 校验并返回法律实体编码；Gas 记账必须落在真实存在的实体上。
      */
     private String requireLegalEntity(String legalEntityCode) {
-        String entity = legalEntityCode == null || legalEntityCode.isBlank() ? "US_ENTITY" : legalEntityCode;
+        String entity = legalEntityCode == null || legalEntityCode.isBlank() ? DefaultValue.LEGAL_ENTITY : legalEntityCode;
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM legal_entity WHERE entity_code = ?",
                 Integer.class, entity);
         if (count == null || count == 0) {
-            throw new BizException("LEGAL_ENTITY_NOT_FOUND", "法律实体不存在: " + entity);
+            throw new BizException(ErrorCode.LEGAL_ENTITY_NOT_FOUND, "法律实体不存在: " + entity);
         }
         return entity;
     }

@@ -1,5 +1,15 @@
 package com.cherryfi.card;
 
+import com.cherryfi.common.constant.CardEventType;
+import com.cherryfi.common.constant.IdPrefix;
+
+import com.cherryfi.common.constant.BusinessType;
+import com.cherryfi.common.constant.CardAuthorizationStatus;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.IdempotencyKeyPrefix;
+import com.cherryfi.common.constant.MockConstant;
+import com.cherryfi.common.constant.SubjectCode;
+
 import com.cherryfi.account.AccountService;
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
@@ -35,7 +45,7 @@ public class CardService {
     @Transactional
     public Map<String, Object> createCardAccount(long userId, long accountId, long assetId, long legalEntityId) {
         accountService.accountRow(accountId);
-        String cardAccountNo = IdGen.no("CA");
+        String cardAccountNo = IdGen.no(IdPrefix.CARD_ACCOUNT.code());
         jdbc.update("INSERT INTO card_account (card_account_no, user_id, account_id, asset_id, legal_entity_id, status, "
                         + "created_at, updated_at) VALUES (?, ?, ?, ?, ?, 'ACTIVE', NOW(3), NOW(3))",
                 cardAccountNo, userId, accountId, assetId, legalEntityId);
@@ -47,7 +57,7 @@ public class CardService {
         Map<String, Object> cardAccount = cardAccountById(cardAccountId);
         Map<String, Object> product = jdbc.queryForMap("SELECT * FROM card_product WHERE id = ?", productId);
         LocalDateTime now = LocalDateTime.now();
-        String cardNo = IdGen.no("CARD");
+        String cardNo = IdGen.no(IdPrefix.CARD.code());
         String maskedPan = "4*** **** **** " + String.format("%04d", Math.abs(cardNo.hashCode()) % 10000);
         jdbc.update("INSERT INTO card (card_no, card_product_id, card_account_id, user_id, card_type, masked_pan, "
                         + "expiry_month, expiry_year, status, created_at, updated_at) "
@@ -77,9 +87,9 @@ public class CardService {
         long assetId = ((Number) cardAccount.get("asset_id")).longValue();
         Map<String, Object> asset = accountService.asset(assetId);
         String billingCurrency = String.valueOf(asset.get("asset_code"));
-        String authNo = IdGen.no("AUTH");
-        Map<String, Object> hold = fundsService.hold(accountId, assetId, "CARD_AUTHORIZATION", authNo, amount,
-                "CARD-HOLD:" + authNo);
+        String authNo = IdGen.no(IdPrefix.CARD_AUTHORIZATION.code());
+        Map<String, Object> hold = fundsService.hold(accountId, assetId, BusinessType.CARD_AUTHORIZATION.code(), authNo, amount,
+                IdempotencyKeyPrefix.CARD_HOLD.code() + authNo);
         Long holdId = jdbc.queryForObject("SELECT id FROM account_hold WHERE hold_no = ?",
                 Long.class, hold.get("holdNo"));
         jdbc.update("INSERT INTO card_authorization (authorization_no, processor_code, processor_transaction_id, "
@@ -92,8 +102,8 @@ public class CardService {
                 authNo, processorCode, processorTransactionId, card.get("id"), card.get("card_account_id"),
                 accountId, assetId, merchantName, mcc, currency == null ? billingCurrency : currency,
                 amount, billingCurrency, amount, amount, holdId, hold.get("holdNo"),
-                "CARD-AUTH:" + processorTransactionId);
-        recordAuthorizationEvent(authNo, "INITIAL_AUTHORIZATION", "EVT-" + processorTransactionId, amount,
+                IdempotencyKeyPrefix.CARD_AUTHORIZATION.code() + processorTransactionId);
+        recordAuthorizationEvent(authNo, CardEventType.INITIAL_AUTHORIZATION.code(), MockConstant.EVENT_PREFIX + processorTransactionId, amount,
                 billingCurrency);
         return authorization(authNo);
     }
@@ -113,22 +123,22 @@ public class CardService {
             return result;
         }
         Map<String, Object> auth = authorization(authorizationNo);
-        if (!List.of("AUTHORIZED", "PARTIALLY_CAPTURED").contains(String.valueOf(auth.get("authorization_status")))) {
-            throw new BizException("AUTHORIZATION_STATUS_INVALID", "授权状态不可清算");
+        if (!List.of(CardAuthorizationStatus.AUTHORIZED.code(), CardAuthorizationStatus.PARTIALLY_CAPTURED.code()).contains(String.valueOf(auth.get("authorization_status")))) {
+            throw new BizException(ErrorCode.AUTHORIZATION_STATUS_INVALID, "授权状态不可清算");
         }
         BigDecimal remaining = new BigDecimal(String.valueOf(auth.get("remaining_hold_amount")));
         if (amount.compareTo(remaining) > 0) {
-            throw new BizException("CLEARING_EXCEEDED", "清算金额超过剩余冻结: " + remaining);
+            throw new BizException(ErrorCode.CLEARING_EXCEEDED, "清算金额超过剩余冻结: " + remaining);
         }
         String holdNo = String.valueOf(auth.get("hold_no"));
-        String clearingNo = IdGen.no("CLR");
-        fundsService.commit(holdNo, amount, "CARD-CLEAR:" + clearingNo, "2002");
+        String clearingNo = IdGen.no(IdPrefix.CARD_CLEARING.code());
+        fundsService.commit(holdNo, amount, IdempotencyKeyPrefix.CARD_CLEAR.code() + clearingNo, SubjectCode.MERCHANT_PAYABLE.code());
         BigDecimal leftover = remaining.subtract(amount);
         if (releaseRemaining && leftover.signum() > 0) {
-            fundsService.release(holdNo, leftover, "CARD-REL:" + clearingNo);
+            fundsService.release(holdNo, leftover, IdempotencyKeyPrefix.CARD_RELEASE.code() + clearingNo);
         }
         BigDecimal newRemaining = releaseRemaining ? BigDecimal.ZERO : leftover;
-        String status = newRemaining.signum() == 0 ? "CLEARED" : "PARTIALLY_CAPTURED";
+        String status = newRemaining.signum() == 0 ? CardAuthorizationStatus.CLEARED.code() : CardAuthorizationStatus.PARTIALLY_CAPTURED.code();
         jdbc.update("UPDATE card_authorization SET captured_amount = captured_amount + ?, "
                         + "remaining_hold_amount = ?, authorization_status = ?, version = version + 1, updated_at = NOW(3) "
                         + "WHERE authorization_no = ?", amount, newRemaining, status, authorizationNo);
@@ -138,7 +148,7 @@ public class CardService {
                         + "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'POSTED', NOW(3), NOW(3), NOW(3))",
                 clearingNo, processorCode, processorClearingId, authorizationNo, auth.get("card_id"),
                 auth.get("card_account_id"), auth.get("account_id"), currency, amount);
-        recordAuthorizationEvent(authorizationNo, "CAPTURE", "EVT-" + processorClearingId, amount, currency);
+        recordAuthorizationEvent(authorizationNo, CardEventType.CAPTURE.code(), MockConstant.EVENT_PREFIX + processorClearingId, amount, currency);
         return clearing(clearingNo);
     }
 
@@ -158,9 +168,9 @@ public class CardService {
         BigDecimal captured = new BigDecimal(String.valueOf(auth.get("captured_amount")));
         BigDecimal refunded = new BigDecimal(String.valueOf(auth.get("refunded_amount")));
         if (amount.compareTo(captured.subtract(refunded)) > 0) {
-            throw new BizException("REFUND_EXCEEDED", "退款金额超过可退款清算金额");
+            throw new BizException(ErrorCode.REFUND_EXCEEDED, "退款金额超过可退款清算金额");
         }
-        String refundNo = IdGen.no("CRF");
+        String refundNo = IdGen.no(IdPrefix.CARD_REFUND.code());
         long accountId = ((Number) auth.get("account_id")).longValue();
         long assetId = ((Number) auth.get("asset_id")).longValue();
         String currency = String.valueOf(auth.get("billing_currency"));
@@ -168,8 +178,8 @@ public class CardService {
                         + "reason, status, idempotency_key, created_at, updated_at) "
                         + "VALUES (?, ?, ?, ?, ?, ?, ?, 'PROCESSING', ?, NOW(3), NOW(3))",
                 refundNo, authorizationNo, auth.get("card_id"), accountId, currency, amount, reason, idempotencyKey);
-        fundsService.credit(accountId, assetId, amount, "CARD_REFUND", refundNo,
-                "CARD-REF-LEDGER:" + refundNo, "2002");
+        fundsService.credit(accountId, assetId, amount, BusinessType.CARD_REFUND.code(), refundNo,
+                IdempotencyKeyPrefix.CARD_REFUND.code() + refundNo, SubjectCode.MERCHANT_PAYABLE.code());
         jdbc.update("UPDATE card_authorization SET refunded_amount = refunded_amount + ?, version = version + 1, "
                 + "updated_at = NOW(3) WHERE authorization_no = ?", amount, authorizationNo);
         jdbc.update("UPDATE card_refund SET status = 'SUCCEEDED', updated_at = NOW(3) WHERE refund_no = ?", refundNo);
@@ -182,18 +192,18 @@ public class CardService {
     @Transactional
     public Map<String, Object> reverseAuthorization(String authorizationNo) {
         Map<String, Object> auth = authorization(authorizationNo);
-        if (!List.of("AUTHORIZED", "PARTIALLY_CAPTURED").contains(String.valueOf(auth.get("authorization_status")))) {
-            throw new BizException("AUTHORIZATION_STATUS_INVALID", "授权状态不可撤销");
+        if (!List.of(CardAuthorizationStatus.AUTHORIZED.code(), CardAuthorizationStatus.PARTIALLY_CAPTURED.code()).contains(String.valueOf(auth.get("authorization_status")))) {
+            throw new BizException(ErrorCode.AUTHORIZATION_STATUS_INVALID, "授权状态不可撤销");
         }
         BigDecimal remaining = new BigDecimal(String.valueOf(auth.get("remaining_hold_amount")));
         if (remaining.signum() > 0) {
             fundsService.release(String.valueOf(auth.get("hold_no")), remaining,
-                    "CARD-REV:" + authorizationNo);
+                    IdempotencyKeyPrefix.CARD_REVERSAL.code() + authorizationNo);
         }
         jdbc.update("UPDATE card_authorization SET reversed_amount = reversed_amount + ?, remaining_hold_amount = 0, "
                         + "authorization_status = 'REVERSED', version = version + 1, updated_at = NOW(3) "
                         + "WHERE authorization_no = ?", remaining, authorizationNo);
-        recordAuthorizationEvent(authorizationNo, "FULL_REVERSAL", "REV-" + authorizationNo, remaining,
+        recordAuthorizationEvent(authorizationNo, CardEventType.FULL_REVERSAL.code(), MockConstant.REVERSAL_PREFIX + authorizationNo, remaining,
                 String.valueOf(auth.get("billing_currency")));
         return authorization(authorizationNo);
     }
@@ -201,7 +211,7 @@ public class CardService {
     public Map<String, Object> card(String cardNo) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM card WHERE card_no = ?", cardNo);
         if (rows.isEmpty()) {
-            throw new BizException("CARD_NOT_FOUND", "卡片不存在: " + cardNo);
+            throw new BizException(ErrorCode.CARD_NOT_FOUND, "卡片不存在: " + cardNo);
         }
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));
         result.put("authorizations", jdbc.queryForList(
@@ -215,7 +225,7 @@ public class CardService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM card_authorization WHERE authorization_no = ?", authorizationNo);
         if (rows.isEmpty()) {
-            throw new BizException("AUTHORIZATION_NOT_FOUND", "授权不存在: " + authorizationNo);
+            throw new BizException(ErrorCode.AUTHORIZATION_NOT_FOUND, "授权不存在: " + authorizationNo);
         }
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));
         result.put("clearings", jdbc.queryForList(
@@ -245,7 +255,7 @@ public class CardService {
     private Map<String, Object> cardAccountById(long id) {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM card_account WHERE id = ?", id);
         if (rows.isEmpty()) {
-            throw new BizException("CARD_ACCOUNT_NOT_FOUND", "卡账户不存在: " + id);
+            throw new BizException(ErrorCode.CARD_ACCOUNT_NOT_FOUND, "卡账户不存在: " + id);
         }
         return new LinkedHashMap<>(rows.get(0));
     }
@@ -258,6 +268,6 @@ public class CardService {
                         + "processor_event_id, amount, currency, event_time, idempotency_key, created_at) "
                         + "VALUES (?, ?, ?, ?, ?, ?, NOW(3), ?, NOW(3))",
                 authorizationId, authorizationNo, eventType, processorEventId, amount, currency,
-                "EVT:" + processorEventId);
+                IdempotencyKeyPrefix.CARD_EVENT.code() + processorEventId);
     }
 }

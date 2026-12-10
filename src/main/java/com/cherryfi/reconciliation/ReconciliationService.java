@@ -2,6 +2,10 @@ package com.cherryfi.reconciliation;
 
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
+import com.cherryfi.common.constant.DifferenceType;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.IdPrefix;
+import com.cherryfi.common.constant.ReconciliationTaskType;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.LinkedHashMap;
@@ -23,10 +27,6 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ReconciliationService {
 
-    private static final Set<String> TASK_TYPES = Set.of(
-            "LEDGER_BALANCE", "TX_ENTRY", "ACCOUNT_LEDGER", "BUSINESS_LEDGER", "BANK", "CHAIN",
-            "GL_DETAIL", "TRIAL_BALANCE", "MERCHANT_PAYABLE", "ALL");
-
     private final JdbcTemplate jdbc;
 
     public ReconciliationService(JdbcTemplate jdbc) {
@@ -40,10 +40,10 @@ public class ReconciliationService {
     @Transactional
     public Map<String, Object> createTask(String taskType, Long legalEntityId, String currency, String businessDate) {
         String type = taskType == null ? "" : taskType.toUpperCase();
-        if (!TASK_TYPES.contains(type)) {
-            throw new BizException("TASK_TYPE_UNSUPPORTED", "不支持的对账类型: " + taskType);
+        if (!ReconciliationTaskType.supports(type)) {
+            throw new BizException(ErrorCode.TASK_TYPE_UNSUPPORTED, "不支持的对账类型: " + taskType);
         }
-        String taskNo = IdGen.no("RCN");
+        String taskNo = IdGen.no(IdPrefix.RECONCILIATION_TASK.code());
         jdbc.update("INSERT INTO reconciliation_task (task_no, task_type, legal_entity_id, currency, business_date, "
                         + "source_system, target_system, status, created_at) "
                         + "VALUES (?, ?, ?, ?, ?, 'MULTI_SOURCE', 'LEDGER', 'CREATED', NOW(3))",
@@ -58,16 +58,16 @@ public class ReconciliationService {
         jdbc.update("DELETE FROM reconciliation_difference WHERE task_id = ?", taskId);
         jdbc.update("UPDATE reconciliation_task SET status = 'RUNNING', started_at = NOW(3) WHERE id = ?", taskId);
         String type = String.valueOf(task.get("task_type"));
-        if (!TASK_TYPES.contains(type)) {
-            throw new BizException("TASK_TYPE_UNSUPPORTED", "不支持的对账类型: " + type);
+        if (!ReconciliationTaskType.supports(type)) {
+            throw new BizException(ErrorCode.TASK_TYPE_UNSUPPORTED, "不支持的对账类型: " + type);
         }
-        boolean all = "ALL".equals(type);
+        boolean all = ReconciliationTaskType.ALL.code().equals(type);
         List<Diff> diffs = new ArrayList<>();
         int checks = 0;
         int matchedChecks = 0;
         int before;
 
-        if (all || "LEDGER_BALANCE".equals(type)) {
+        if (all || ReconciliationTaskType.LEDGER_BALANCE.code().equals(type)) {
             before = diffs.size();
             checkLedgerBalance(diffs);
             checks++;
@@ -75,7 +75,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "TX_ENTRY".equals(type)) {
+        if (all || ReconciliationTaskType.TX_ENTRY.code().equals(type)) {
             before = diffs.size();
             checkTransactionEntry(diffs);
             checks++;
@@ -83,7 +83,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "ACCOUNT_LEDGER".equals(type)) {
+        if (all || ReconciliationTaskType.ACCOUNT_LEDGER.code().equals(type)) {
             before = diffs.size();
             checkAccountLedger(diffs);
             checks++;
@@ -91,7 +91,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "BUSINESS_LEDGER".equals(type)) {
+        if (all || ReconciliationTaskType.BUSINESS_LEDGER.code().equals(type)) {
             before = diffs.size();
             checkBusinessLedger(diffs);
             checks++;
@@ -99,7 +99,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "BANK".equals(type)) {
+        if (all || ReconciliationTaskType.BANK.code().equals(type)) {
             before = diffs.size();
             checkUnmatchedExternal(diffs);
             checks++;
@@ -107,7 +107,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "CHAIN".equals(type)) {
+        if (all || ReconciliationTaskType.CHAIN.code().equals(type)) {
             before = diffs.size();
             checkChainBalance(diffs);
             checks++;
@@ -115,7 +115,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "GL_DETAIL".equals(type)) {
+        if (all || ReconciliationTaskType.GL_DETAIL.code().equals(type)) {
             before = diffs.size();
             checkGeneralLedger(diffs);
             checks++;
@@ -123,7 +123,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "TRIAL_BALANCE".equals(type)) {
+        if (all || ReconciliationTaskType.TRIAL_BALANCE.code().equals(type)) {
             before = diffs.size();
             checkTrialBalance(diffs);
             checks++;
@@ -131,7 +131,7 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
-        if (all || "MERCHANT_PAYABLE".equals(type)) {
+        if (all || ReconciliationTaskType.MERCHANT_PAYABLE.code().equals(type)) {
             before = diffs.size();
             checkMerchantPayable(diffs);
             checks++;
@@ -146,7 +146,7 @@ public class ReconciliationService {
             jdbc.update("INSERT INTO reconciliation_difference (difference_no, task_id, difference_type, severity, "
                             + "business_no, currency, expected_amount, actual_amount, difference_amount, status, reason, "
                             + "created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'DETECTED', ?, NOW(3))",
-                    IdGen.no("DIF"), taskId, diff.type(), diff.severity(), diff.businessNo(), diff.currency(),
+                    IdGen.no(IdPrefix.DIFFERENCE.code()), taskId, diff.type(), diff.severity(), diff.businessNo(), diff.currency(),
                     diff.expected(), diff.actual(), difference, "对账引擎自动发现");
         }
         jdbc.update("UPDATE reconciliation_task SET status = 'COMPLETED', total_count = ?, matched_count = ?, "
@@ -159,7 +159,7 @@ public class ReconciliationService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM reconciliation_task WHERE task_no = ?", taskNo);
         if (rows.isEmpty()) {
-            throw new BizException("TASK_NOT_FOUND", "对账任务不存在: " + taskNo);
+            throw new BizException(ErrorCode.TASK_NOT_FOUND, "对账任务不存在: " + taskNo);
         }
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));
         result.put("differences", jdbc.queryForList(
@@ -199,7 +199,7 @@ public class ReconciliationService {
         for (Map<String, Object> row : rows) {
             BigDecimal expected = dec(row.get("entry_debit")).add(dec(row.get("entry_credit")));
             BigDecimal actual = dec(row.get("debit_total")).add(dec(row.get("credit_total")));
-            diffs.add(new Diff("LEDGER_BALANCE", "CRITICAL", "LA#" + row.get("ledger_account_id"),
+            diffs.add(new Diff(DifferenceType.LEDGER_BALANCE.code(), DifferenceType.LEDGER_BALANCE.severity(), "LA#" + row.get("ledger_account_id"),
                     String.valueOf(row.get("currency")), expected, actual));
         }
     }
@@ -210,14 +210,14 @@ public class ReconciliationService {
                         + "ON e.transaction_id = t.id WHERE t.transaction_status = 'POSTED' "
                         + "GROUP BY t.id, t.transaction_no, t.currency HAVING COUNT(e.id) = 0");
         for (Map<String, Object> row : noEntry) {
-            diffs.add(new Diff("TX_WITHOUT_ENTRY", "CRITICAL", String.valueOf(row.get("transaction_no")),
+            diffs.add(new Diff(DifferenceType.TX_WITHOUT_ENTRY.code(), DifferenceType.TX_WITHOUT_ENTRY.severity(), String.valueOf(row.get("transaction_no")),
                     String.valueOf(row.get("currency")), null, null));
         }
         List<Map<String, Object>> orphanEntry = jdbc.queryForList(
                 "SELECT e.id, e.currency FROM ledger_entry e LEFT JOIN ledger_transaction t "
                         + "ON t.id = e.transaction_id WHERE t.id IS NULL");
         for (Map<String, Object> row : orphanEntry) {
-            diffs.add(new Diff("ENTRY_WITHOUT_TX", "CRITICAL", "ENTRY#" + row.get("id"),
+            diffs.add(new Diff(DifferenceType.ENTRY_WITHOUT_TX.code(), DifferenceType.ENTRY_WITHOUT_TX.severity(), "ENTRY#" + row.get("id"),
                     String.valueOf(row.get("currency")), null, null));
         }
     }
@@ -237,7 +237,7 @@ public class ReconciliationService {
             BigDecimal accountTotal = dec(row.get("total_balance"));
             BigDecimal ledgerTotal = dec(row.get("ledger_total"));
             if (accountTotal.compareTo(ledgerTotal) != 0) {
-                diffs.add(new Diff("ACCOUNT_LEDGER_MISMATCH", "CRITICAL",
+                diffs.add(new Diff(DifferenceType.ACCOUNT_LEDGER_MISMATCH.code(), DifferenceType.ACCOUNT_LEDGER_MISMATCH.severity(),
                         "ACCOUNT#" + row.get("account_id") + "/ASSET#" + row.get("asset_id"),
                         String.valueOf(row.get("asset_code")), ledgerTotal, accountTotal));
             }
@@ -249,7 +249,7 @@ public class ReconciliationService {
                 "SELECT payment_no, currency_code FROM payment_order WHERE status = 'SUCCEEDED' "
                         + "AND ledger_status <> 'POSTED'");
         for (Map<String, Object> row : paymentRows) {
-            diffs.add(new Diff("PAYMENT_WITHOUT_LEDGER", "ERROR", String.valueOf(row.get("payment_no")),
+            diffs.add(new Diff(DifferenceType.PAYMENT_WITHOUT_LEDGER.code(), DifferenceType.PAYMENT_WITHOUT_LEDGER.severity(), String.valueOf(row.get("payment_no")),
                     String.valueOf(row.get("currency_code")), null, null));
         }
         List<Map<String, Object>> cardRows = jdbc.queryForList(
@@ -258,7 +258,7 @@ public class ReconciliationService {
                         + "AND lt.business_type = 'CARD_AUTHORIZATION' AND lt.business_event_type = 'COMMIT' "
                         + "WHERE ca.captured_amount > 0 AND lt.id IS NULL");
         for (Map<String, Object> row : cardRows) {
-            diffs.add(new Diff("CARD_CLEARING_WITHOUT_LEDGER", "ERROR",
+            diffs.add(new Diff(DifferenceType.CARD_CLEARING_WITHOUT_LEDGER.code(), DifferenceType.CARD_CLEARING_WITHOUT_LEDGER.severity(),
                     String.valueOf(row.get("authorization_no")), String.valueOf(row.get("billing_currency")),
                     null, dec(row.get("captured_amount"))));
         }
@@ -268,7 +268,7 @@ public class ReconciliationService {
                         + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction t "
                         + "  WHERE t.business_type = 'CHAIN_DEPOSIT' AND t.business_no = d.deposit_no)");
         for (Map<String, Object> row : depositRows) {
-            diffs.add(new Diff("CHAIN_DEPOSIT_WITHOUT_LEDGER", "ERROR",
+            diffs.add(new Diff(DifferenceType.CHAIN_DEPOSIT_WITHOUT_LEDGER.code(), DifferenceType.CHAIN_DEPOSIT_WITHOUT_LEDGER.severity(),
                     String.valueOf(row.get("deposit_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("amount"))));
         }
@@ -278,7 +278,7 @@ public class ReconciliationService {
                         + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction t "
                         + "  WHERE t.business_type = 'CHAIN_WITHDRAWAL' AND t.business_no = w.withdrawal_no)");
         for (Map<String, Object> row : withdrawalRows) {
-            diffs.add(new Diff("CHAIN_WITHDRAWAL_WITHOUT_LEDGER", "ERROR",
+            diffs.add(new Diff(DifferenceType.CHAIN_WITHDRAWAL_WITHOUT_LEDGER.code(), DifferenceType.CHAIN_WITHDRAWAL_WITHOUT_LEDGER.severity(),
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("amount"))));
         }
@@ -290,7 +290,7 @@ public class ReconciliationService {
                         + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'CHAIN_WITHDRAWAL' "
                         + "  AND e.business_no = w.withdrawal_no AND la.subject_id = 4002)");
         for (Map<String, Object> row : feeRows) {
-            diffs.add(new Diff("WITHDRAWAL_FEE_WITHOUT_REVENUE", "ERROR",
+            diffs.add(new Diff(DifferenceType.WITHDRAWAL_FEE_WITHOUT_REVENUE.code(), DifferenceType.WITHDRAWAL_FEE_WITHOUT_REVENUE.severity(),
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("fee_amount"))));
         }
@@ -306,7 +306,7 @@ public class ReconciliationService {
             BigDecimal expected = dec(row.get("fee_amount"));
             BigDecimal actual = dec(row.get("revenue_amount"));
             if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("WITHDRAWAL_FEE_AMOUNT_MISMATCH", "ERROR",
+                diffs.add(new Diff(DifferenceType.WITHDRAWAL_FEE_AMOUNT_MISMATCH.code(), DifferenceType.WITHDRAWAL_FEE_AMOUNT_MISMATCH.severity(),
                         String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                         expected, actual));
             }
@@ -320,7 +320,7 @@ public class ReconciliationService {
                         + "WHERE w.status = 'CONFIRMED' AND w.fee_amount > 0 "
                         + "  AND (e.currency <> am.asset_code OR e.network <> am.network)");
         for (Map<String, Object> row : feeCurrencyRows) {
-            diffs.add(new Diff("WITHDRAWAL_FEE_CURRENCY_MISMATCH", "ERROR",
+            diffs.add(new Diff(DifferenceType.WITHDRAWAL_FEE_CURRENCY_MISMATCH.code(), DifferenceType.WITHDRAWAL_FEE_CURRENCY_MISMATCH.severity(),
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("fee_amount"))));
         }
@@ -332,7 +332,7 @@ public class ReconciliationService {
                         + "  WHERE lt.business_type = 'CHAIN_WITHDRAWAL_GAS' "
                         + "    AND lt.business_no = w.withdrawal_no)");
         for (Map<String, Object> row : withdrawalGasRows) {
-            diffs.add(new Diff("WITHDRAWAL_GAS_WITHOUT_LEDGER", "ERROR",
+            diffs.add(new Diff(DifferenceType.WITHDRAWAL_GAS_WITHOUT_LEDGER.code(), DifferenceType.WITHDRAWAL_GAS_WITHOUT_LEDGER.severity(),
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("gas_fee_amount"))));
         }
@@ -348,7 +348,7 @@ public class ReconciliationService {
             BigDecimal expected = dec(row.get("gas_fee_amount"));
             BigDecimal actual = dec(row.get("expense_amount"));
             if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("WITHDRAWAL_GAS_AMOUNT_MISMATCH", "ERROR",
+                diffs.add(new Diff(DifferenceType.WITHDRAWAL_GAS_AMOUNT_MISMATCH.code(), DifferenceType.WITHDRAWAL_GAS_AMOUNT_MISMATCH.severity(),
                         String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                         expected, actual));
             }
@@ -362,7 +362,7 @@ public class ReconciliationService {
                         + "WHERE w.status = 'CONFIRMED' AND w.gas_fee_amount > 0 "
                         + "  AND (e.currency <> gam.asset_code OR e.network <> gam.network)");
         for (Map<String, Object> row : withdrawalGasCurrencyRows) {
-            diffs.add(new Diff("WITHDRAWAL_GAS_CURRENCY_MISMATCH", "ERROR",
+            diffs.add(new Diff(DifferenceType.WITHDRAWAL_GAS_CURRENCY_MISMATCH.code(), DifferenceType.WITHDRAWAL_GAS_CURRENCY_MISMATCH.severity(),
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("gas_fee_amount"))));
         }
@@ -376,7 +376,7 @@ public class ReconciliationService {
                         + "  WHERE lt.business_type = 'CHAIN_SWEEP_GAS' "
                         + "    AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash))");
         for (Map<String, Object> row : gasRows) {
-            diffs.add(new Diff("SWEEP_GAS_WITHOUT_LEDGER", "ERROR",
+            diffs.add(new Diff(DifferenceType.SWEEP_GAS_WITHOUT_LEDGER.code(), DifferenceType.SWEEP_GAS_WITHOUT_LEDGER.severity(),
                     "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
                     String.valueOf(row.get("asset_code")), null, dec(row.get("gas_fee_amount"))));
         }
@@ -396,7 +396,7 @@ public class ReconciliationService {
             BigDecimal expected = dec(row.get("gas_fee_amount"));
             BigDecimal actual = dec(row.get("expense_amount"));
             if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("SWEEP_GAS_AMOUNT_MISMATCH", "ERROR",
+                diffs.add(new Diff(DifferenceType.SWEEP_GAS_AMOUNT_MISMATCH.code(), DifferenceType.SWEEP_GAS_AMOUNT_MISMATCH.severity(),
                         "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
                         String.valueOf(row.get("asset_code")), expected, actual));
             }
@@ -414,7 +414,7 @@ public class ReconciliationService {
                         + "    AND la.subject_id = 5002 "
                         + "    AND (e.currency <> gam.asset_code OR e.network <> gam.network))");
         for (Map<String, Object> row : sweepGasCurrencyRows) {
-            diffs.add(new Diff("SWEEP_GAS_CURRENCY_MISMATCH", "ERROR",
+            diffs.add(new Diff(DifferenceType.SWEEP_GAS_CURRENCY_MISMATCH.code(), DifferenceType.SWEEP_GAS_CURRENCY_MISMATCH.severity(),
                     "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
                     String.valueOf(row.get("asset_code")), null, dec(row.get("gas_fee_amount"))));
         }
@@ -423,7 +423,7 @@ public class ReconciliationService {
                         + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction t WHERE t.business_type = 'QR_PAYMENT' "
                         + "  AND t.business_no = q.qr_no)");
         for (Map<String, Object> row : qrRows) {
-            diffs.add(new Diff("QR_PAYMENT_WITHOUT_LEDGER", "ERROR",
+            diffs.add(new Diff(DifferenceType.QR_PAYMENT_WITHOUT_LEDGER.code(), DifferenceType.QR_PAYMENT_WITHOUT_LEDGER.severity(),
                     String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
                     null, dec(row.get("amount"))));
         }
@@ -438,7 +438,7 @@ public class ReconciliationService {
             BigDecimal expected = dec(row.get("amount"));
             BigDecimal actual = dec(row.get("credited"));
             if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("QR_PAYMENT_AMOUNT_MISMATCH", "ERROR",
+                diffs.add(new Diff(DifferenceType.QR_PAYMENT_AMOUNT_MISMATCH.code(), DifferenceType.QR_PAYMENT_AMOUNT_MISMATCH.severity(),
                         String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
                         expected, actual));
             }
@@ -454,7 +454,7 @@ public class ReconciliationService {
             BigDecimal expected = dec(row.get("fee_amount"));
             BigDecimal actual = dec(row.get("fee_credited"));
             if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("QR_PAYMENT_FEE_MISMATCH", "ERROR",
+                diffs.add(new Diff(DifferenceType.QR_PAYMENT_FEE_MISMATCH.code(), DifferenceType.QR_PAYMENT_FEE_MISMATCH.severity(),
                         String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
                         expected, actual));
             }
@@ -466,7 +466,7 @@ public class ReconciliationService {
                         + "WHERE q.status = 'PAID' "
                         + "  AND (e.currency <> q.currency OR e.network <> q.network)");
         for (Map<String, Object> row : qrCurrencyRows) {
-            diffs.add(new Diff("QR_PAYMENT_CURRENCY_MISMATCH", "ERROR",
+            diffs.add(new Diff(DifferenceType.QR_PAYMENT_CURRENCY_MISMATCH.code(), DifferenceType.QR_PAYMENT_CURRENCY_MISMATCH.severity(),
                     String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
                     null, dec(row.get("amount"))));
         }
@@ -501,7 +501,7 @@ public class ReconciliationService {
             BigDecimal expected = dec(row.get("paid"));
             BigDecimal actual = ledger.getOrDefault(key, BigDecimal.ZERO);
             if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("MERCHANT_PAYABLE_MISMATCH", "CRITICAL",
+                diffs.add(new Diff(DifferenceType.MERCHANT_PAYABLE_MISMATCH.code(), DifferenceType.MERCHANT_PAYABLE_MISMATCH.severity(),
                         "MERCHANT:" + row.get("merchant_id"), String.valueOf(row.get("currency")),
                         expected, actual));
             }
@@ -512,7 +512,7 @@ public class ReconciliationService {
                 continue;
             }
             String[] parts = entry.getKey().split("\\|", 3);
-            diffs.add(new Diff("MERCHANT_PAYABLE_MISMATCH", "CRITICAL", "MERCHANT:" + parts[0],
+            diffs.add(new Diff(DifferenceType.MERCHANT_PAYABLE_MISMATCH.code(), DifferenceType.MERCHANT_PAYABLE_MISMATCH.severity(), "MERCHANT:" + parts[0],
                     parts[1], BigDecimal.ZERO, entry.getValue()));
         }
     }
@@ -526,7 +526,7 @@ public class ReconciliationService {
                 "SELECT external_transaction_id, currency, amount FROM external_transaction "
                         + "WHERE reconcile_status = 'PENDING'");
         for (Map<String, Object> row : rows) {
-            diffs.add(new Diff("EXTERNAL_UNMATCHED", "WARN", String.valueOf(row.get("external_transaction_id")),
+            diffs.add(new Diff(DifferenceType.EXTERNAL_UNMATCHED.code(), DifferenceType.EXTERNAL_UNMATCHED.severity(), String.valueOf(row.get("external_transaction_id")),
                     String.valueOf(row.get("currency")), dec(row.get("amount")), BigDecimal.ZERO));
         }
     }
@@ -582,7 +582,7 @@ public class ReconciliationService {
             BigDecimal actual = chain.getOrDefault(k, BigDecimal.ZERO);
             if (expected.compareTo(actual) != 0) {
                 String[] parts = k.split("\\|", 2);
-                diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + parts[1],
+                diffs.add(new Diff(DifferenceType.CHAIN_BALANCE_MISMATCH.code(), DifferenceType.CHAIN_BALANCE_MISMATCH.severity(), "CHAIN:" + parts[1],
                         parts[0], expected, actual));
             }
         }
@@ -619,23 +619,23 @@ public class ReconciliationService {
             BigDecimal detailCredit = dec(row.get("credit_total"));
             String businessNo = "GL:" + row.get("legal_entity") + "/SUBJECT:" + row.get("subject_id");
             if (glDebit.compareTo(detailDebit) != 0) {
-                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL", businessNo + "/DEBIT",
+                diffs.add(new Diff(DifferenceType.GL_DETAIL_MISMATCH.code(), DifferenceType.GL_DETAIL_MISMATCH.severity(), businessNo + "/DEBIT",
                         String.valueOf(row.get("currency")), glDebit, detailDebit));
             }
             if (glCredit.compareTo(detailCredit) != 0) {
-                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL", businessNo + "/CREDIT",
+                diffs.add(new Diff(DifferenceType.GL_DETAIL_MISMATCH.code(), DifferenceType.GL_DETAIL_MISMATCH.severity(), businessNo + "/CREDIT",
                         String.valueOf(row.get("currency")), glCredit, detailCredit));
             }
         }
         for (Map.Entry<String, BigDecimal[]> entry : generalLedger.entrySet()) {
             String[] parts = entry.getKey().split("\\|", 4);
             if (entry.getValue()[0].signum() != 0) {
-                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL",
+                diffs.add(new Diff(DifferenceType.GL_DETAIL_MISMATCH.code(), DifferenceType.GL_DETAIL_MISMATCH.severity(),
                         "GL:" + parts[0] + "/SUBJECT:" + parts[3] + "/DEBIT", parts[1], entry.getValue()[0],
                         BigDecimal.ZERO));
             }
             if (entry.getValue()[1].signum() != 0) {
-                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL",
+                diffs.add(new Diff(DifferenceType.GL_DETAIL_MISMATCH.code(), DifferenceType.GL_DETAIL_MISMATCH.severity(),
                         "GL:" + parts[0] + "/SUBJECT:" + parts[3] + "/CREDIT", parts[1], entry.getValue()[1],
                         BigDecimal.ZERO));
             }
@@ -654,7 +654,7 @@ public class ReconciliationService {
                         + "GROUP BY la.legal_entity, e.currency, e.network "
                         + "HAVING debit_total <> credit_total");
         for (Map<String, Object> row : rows) {
-            diffs.add(new Diff("TRIAL_BALANCE_MISMATCH", "CRITICAL",
+            diffs.add(new Diff(DifferenceType.TRIAL_BALANCE_MISMATCH.code(), DifferenceType.TRIAL_BALANCE_MISMATCH.severity(),
                     "TRIAL:" + row.get("legal_entity") + "/" + row.get("network"),
                     String.valueOf(row.get("currency")), dec(row.get("debit_total")),
                     dec(row.get("credit_total"))));

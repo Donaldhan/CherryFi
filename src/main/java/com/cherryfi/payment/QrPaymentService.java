@@ -1,5 +1,16 @@
 package com.cherryfi.payment;
 
+import com.cherryfi.common.constant.IdPrefix;
+
+import com.cherryfi.common.constant.Stablecoin;
+
+import com.cherryfi.common.constant.AssetType;
+import com.cherryfi.common.constant.BusinessType;
+import com.cherryfi.common.constant.DefaultValue;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.IdempotencyKeyPrefix;
+import com.cherryfi.common.constant.QrPaymentStatus;
+
 import com.cherryfi.account.AccountService;
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
@@ -9,7 +20,6 @@ import java.math.RoundingMode;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -26,9 +36,6 @@ import org.springframework.transaction.annotation.Transactional;
  */
 @Service
 public class QrPaymentService {
-
-    /** 扫码支付仅支持稳定币，避免把法币或波动币种纳入商户收单口径。 */
-    private static final Set<String> SUPPORTED_ASSETS = Set.of("USDT", "USDC");
 
     private final JdbcTemplate jdbc;
     private final AccountService accountService;
@@ -49,25 +56,25 @@ public class QrPaymentService {
     public Map<String, Object> createOrder(Long merchantId, String merchantName, long assetId, BigDecimal amount,
                                            BigDecimal feeRate, String legalEntity, String idempotencyKey) {
         if (merchantId == null) {
-            throw new BizException("QR_MERCHANT_REQUIRED", "扫码支付必须指定商户 ID");
+            throw new BizException(ErrorCode.QR_MERCHANT_REQUIRED, "扫码支付必须指定商户 ID");
         }
         if (amount == null || amount.signum() <= 0) {
-            throw new BizException("QR_AMOUNT_INVALID", "扫码支付金额必须大于零");
+            throw new BizException(ErrorCode.QR_AMOUNT_INVALID, "扫码支付金额必须大于零");
         }
         if (merchantName == null || merchantName.isBlank()) {
-            throw new BizException("QR_MERCHANT_REQUIRED", "商户名称不能为空");
+            throw new BizException(ErrorCode.QR_MERCHANT_REQUIRED, "商户名称不能为空");
         }
         BigDecimal rate = feeRate == null ? BigDecimal.ZERO : feeRate;
         if (rate.signum() < 0 || rate.compareTo(BigDecimal.ONE) >= 0) {
-            throw new BizException("QR_FEE_RATE_INVALID", "商户收款费率必须在 [0, 1) 之间");
+            throw new BizException(ErrorCode.QR_FEE_RATE_INVALID, "商户收款费率必须在 [0, 1) 之间");
         }
         Map<String, Object> asset = accountService.asset(assetId);
         String currency = String.valueOf(asset.get("asset_code"));
-        if (!"CRYPTO".equals(String.valueOf(asset.get("asset_type")))
-                || !SUPPORTED_ASSETS.contains(currency)) {
-            throw new BizException("QR_ASSET_UNSUPPORTED", "扫码支付仅支持稳定币 USDT/USDC: " + currency);
+        if (!AssetType.CRYPTO.code().equals(String.valueOf(asset.get("asset_type")))
+                || !Stablecoin.supports(currency)) {
+            throw new BizException(ErrorCode.QR_ASSET_UNSUPPORTED, "扫码支付仅支持稳定币 USDT/USDC: " + currency);
         }
-        String entity = legalEntity == null || legalEntity.isBlank() ? "US_ENTITY" : legalEntity;
+        String entity = legalEntity == null || legalEntity.isBlank() ? DefaultValue.LEGAL_ENTITY : legalEntity;
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT * FROM qr_payment_order WHERE legal_entity = ? AND idempotency_key = ?",
                 entity, idempotencyKey);
@@ -79,7 +86,7 @@ public class QrPaymentService {
         }
         BigDecimal fee = amount.multiply(rate).setScale(18, RoundingMode.HALF_UP);
         BigDecimal net = amount.subtract(fee);
-        String qrNo = IdGen.no("QRP");
+        String qrNo = IdGen.no(IdPrefix.QR_PAYMENT.code());
         jdbc.update("INSERT INTO qr_payment_order (qr_no, legal_entity, merchant_id, merchant_name, asset_id, "
                         + "currency, network, amount, fee_rate, fee_amount, net_amount, status, idempotency_key, "
                         + "version, created_at, updated_at) "
@@ -101,11 +108,11 @@ public class QrPaymentService {
     @Transactional
     public Map<String, Object> pay(String qrNo, long payerAccountId) {
         Map<String, Object> order = order(qrNo);
-        if ("PAID".equals(String.valueOf(order.get("status")))) {
+        if (QrPaymentStatus.PAID.code().equals(String.valueOf(order.get("status")))) {
             return paidResult(order);
         }
-        if (!"CREATED".equals(String.valueOf(order.get("status")))) {
-            throw new BizException("QR_NOT_PAYABLE", "当前状态不可支付: " + order.get("status"));
+        if (!QrPaymentStatus.CREATED.code().equals(String.valueOf(order.get("status")))) {
+            throw new BizException(ErrorCode.QR_NOT_PAYABLE, "当前状态不可支付: " + order.get("status"));
         }
         long assetId = ((Number) order.get("asset_id")).longValue();
         long merchantId = ((Number) order.get("merchant_id")).longValue();
@@ -118,13 +125,13 @@ public class QrPaymentService {
                 payerAccountId, qrNo);
         if (rows == 0) {
             Map<String, Object> latest = order(qrNo);
-            if ("PAID".equals(String.valueOf(latest.get("status")))) {
+            if (QrPaymentStatus.PAID.code().equals(String.valueOf(latest.get("status")))) {
                 return paidResult(latest);
             }
-            throw new BizException("QR_PAYMENT_CONFLICT", "扫码支付单状态已被并发修改");
+            throw new BizException(ErrorCode.QR_PAYMENT_CONFLICT, "扫码支付单状态已被并发修改");
         }
-        fundsService.merchantCollect(payerAccountId, assetId, merchantId, amount, fee, "QR_PAYMENT", qrNo,
-                "QR-PAY:" + qrNo);
+        fundsService.merchantCollect(payerAccountId, assetId, merchantId, amount, fee, BusinessType.QR_PAYMENT.code(), qrNo,
+                IdempotencyKeyPrefix.QR_PAYMENT.code() + qrNo);
         String ledgerNo = null;
         List<Map<String, Object>> ledgerRows = jdbc.queryForList(
                 "SELECT transaction_no FROM ledger_transaction WHERE business_type = 'QR_PAYMENT' "
@@ -141,7 +148,7 @@ public class QrPaymentService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM qr_payment_order WHERE qr_no = ?", qrNo);
         if (rows.isEmpty()) {
-            throw new BizException("QR_NOT_FOUND", "扫码支付单不存在: " + qrNo);
+            throw new BizException(ErrorCode.QR_NOT_FOUND, "扫码支付单不存在: " + qrNo);
         }
         return new LinkedHashMap<>(rows.get(0));
     }

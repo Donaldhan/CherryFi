@@ -1,5 +1,10 @@
 package com.cherryfi.treasury;
 
+import com.cherryfi.common.constant.IdPrefix;
+
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.SettlementStatus;
+
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
 import java.math.BigDecimal;
@@ -45,7 +50,7 @@ public class TreasuryService {
             result.put("idempotent", true);
             return result;
         }
-        String settlementNo = IdGen.no("SET");
+        String settlementNo = IdGen.no(IdPrefix.SETTLEMENT.code());
         jdbc.update("INSERT INTO settlement_order (settlement_no, settlement_type, legal_entity_id, source_account_id, "
                         + "target_account_id, currency, amount, fee_amount, status, idempotency_key, created_at, updated_at) "
                         + "VALUES (?, ?, ?, ?, ?, ?, ?, 0, 'CREATED', ?, NOW(3), NOW(3))",
@@ -57,7 +62,7 @@ public class TreasuryService {
     @Transactional
     public Map<String, Object> completeSettlement(String settlementNo) {
         Map<String, Object> settlement = settlement(settlementNo);
-        if ("SETTLED".equals(settlement.get("status"))) {
+        if (SettlementStatus.SETTLED.code().equals(settlement.get("status"))) {
             return settlement;
         }
         String currency = String.valueOf(settlement.get("currency"));
@@ -70,7 +75,7 @@ public class TreasuryService {
                             + "WHERE treasury_account_id = ? AND currency = ? AND available_balance >= ?",
                     amount, amount, source.longValue(), currency, amount);
             if (rows == 0) {
-                throw new BizException("TREASURY_INSUFFICIENT", "资金来源账户余额不足");
+                throw new BizException(ErrorCode.TREASURY_INSUFFICIENT, "资金来源账户余额不足");
             }
         }
         if (target != null) {
@@ -123,7 +128,7 @@ public class TreasuryService {
      */
     @Transactional
     public List<Map<String, Object>> snapshotPositions(long legalEntityId) {
-        String snapshotNo = IdGen.no("SNAP");
+        String snapshotNo = IdGen.no(IdPrefix.SNAPSHOT.code());
         List<Map<String, Object>> accounts = accounts(legalEntityId);
         for (Map<String, Object> account : accounts) {
             jdbc.update("INSERT INTO treasury_position_snapshot (snapshot_no, legal_entity_id, treasury_account_id, "
@@ -141,7 +146,7 @@ public class TreasuryService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM settlement_order WHERE settlement_no = ?", settlementNo);
         if (rows.isEmpty()) {
-            throw new BizException("SETTLEMENT_NOT_FOUND", "结算单不存在: " + settlementNo);
+            throw new BizException(ErrorCode.SETTLEMENT_NOT_FOUND, "结算单不存在: " + settlementNo);
         }
         return new LinkedHashMap<>(rows.get(0));
     }

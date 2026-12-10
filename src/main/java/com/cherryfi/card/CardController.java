@@ -1,5 +1,7 @@
 package com.cherryfi.card;
 
+import com.cherryfi.common.constant.DefaultValue;
+
 import com.cherryfi.common.Req;
 import java.util.Map;
 import org.springframework.web.bind.annotation.GetMapping;
@@ -43,7 +45,7 @@ public class CardController {
                 Req.str(body, "processorTransactionId"),
                 Req.str(body, "cardNo"),
                 Req.dec(body, "amount"),
-                Req.strOr(body, "currency", "USD"),
+                Req.strOr(body, "currency", DefaultValue.CARD_CURRENCY),
                 Req.strOr(body, "merchantName", "Demo Merchant"),
                 Req.strOr(body, "mcc", "5411"));
     }

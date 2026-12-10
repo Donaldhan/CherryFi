@@ -1,5 +1,14 @@
 package com.cherryfi.ledger;
 
+import com.cherryfi.common.constant.IdPrefix;
+import com.cherryfi.common.constant.OperationType;
+
+import com.cherryfi.common.constant.LedgerAccountNo;
+
+import com.cherryfi.common.constant.EntryType;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.LedgerTransactionStatus;
+
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
 import com.fasterxml.jackson.core.JsonProcessingException;
@@ -67,13 +76,13 @@ public class LedgerService {
     private Map<String, Object> doPost(PostCommand cmd) {
         List<EntryLine> entries = cmd.entries();
         if (entries == null || entries.size() < 2) {
-            throw new BizException("LEDGER_INVALID", "账务交易至少需要两条分录");
+            throw new BizException(ErrorCode.LEDGER_INVALID, "账务交易至少需要两条分录");
         }
         validateBalanced(entries);
         List<Map<String, Object>> accounts = resolveAccounts(entries);
 
         long transactionId = IdGen.nextId();
-        String transactionNo = IdGen.no("LTX");
+        String transactionNo = IdGen.no(IdPrefix.LEDGER_TRANSACTION.code());
         jdbc.update("INSERT INTO ledger_transaction (id, transaction_no, business_type, business_no, "
                         + "business_event_type, idempotency_key, transaction_type, legal_entity, currency, "
                         + "transaction_status, reversal_of, description, business_time, posted_at, created_at, updated_at) "
@@ -99,7 +108,7 @@ public class LedgerService {
 
             String key = ledgerAccountId + "|" + line.currency() + "|" + (line.network() == null ? "" : line.network());
             BigDecimal[] amounts = delta.computeIfAbsent(key, k -> new BigDecimal[]{BigDecimal.ZERO, BigDecimal.ZERO});
-            if ("DEBIT".equals(line.entryType())) {
+            if (EntryType.DEBIT.code().equals(line.entryType())) {
                 amounts[0] = amounts[0].add(line.amount());
             } else {
                 amounts[1] = amounts[1].add(line.amount());
@@ -111,7 +120,7 @@ public class LedgerService {
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("transactionId", transactionId);
         result.put("transactionNo", transactionNo);
-        result.put("status", "POSTED");
+        result.put("status", LedgerTransactionStatus.POSTED.code());
         result.put("idempotent", false);
         return result;
     }
@@ -121,17 +130,17 @@ public class LedgerService {
         Map<String, BigDecimal> credit = new HashMap<>();
         for (EntryLine line : entries) {
             if (line.accountNo() == null || line.currency() == null || line.amount() == null) {
-                throw new BizException("LEDGER_INVALID", "分录缺少账户、币种或金额");
+                throw new BizException(ErrorCode.LEDGER_INVALID, "分录缺少账户、币种或金额");
             }
             if (line.amount().signum() <= 0) {
-                throw new BizException("LEDGER_INVALID", "分录金额必须大于零");
+                throw new BizException(ErrorCode.LEDGER_INVALID, "分录金额必须大于零");
             }
-            if ("DEBIT".equals(line.entryType())) {
+            if (EntryType.DEBIT.code().equals(line.entryType())) {
                 debit.merge(line.currency(), line.amount(), BigDecimal::add);
-            } else if ("CREDIT".equals(line.entryType())) {
+            } else if (EntryType.CREDIT.code().equals(line.entryType())) {
                 credit.merge(line.currency(), line.amount(), BigDecimal::add);
             } else {
-                throw new BizException("LEDGER_INVALID", "非法分录方向: " + line.entryType());
+                throw new BizException(ErrorCode.LEDGER_INVALID, "非法分录方向: " + line.entryType());
             }
         }
         var currencies = new java.util.HashSet<String>();
@@ -141,7 +150,7 @@ public class LedgerService {
             BigDecimal d = debit.getOrDefault(currency, BigDecimal.ZERO);
             BigDecimal c = credit.getOrDefault(currency, BigDecimal.ZERO);
             if (d.compareTo(c) != 0) {
-                throw new BizException("LEDGER_NOT_BALANCED", "币种 " + currency + " 借贷不平: 借 " + d + " 贷 " + c);
+                throw new BizException(ErrorCode.LEDGER_NOT_BALANCED, "币种 " + currency + " 借贷不平: 借 " + d + " 贷 " + c);
             }
         }
     }
@@ -153,14 +162,14 @@ public class LedgerService {
                     "SELECT id, subject_id, currency, network, status FROM ledger_account WHERE account_no = ?",
                     line.accountNo());
             if (rows.isEmpty()) {
-                throw new BizException("LEDGER_ACCOUNT_NOT_FOUND", "账务账户不存在: " + line.accountNo());
+                throw new BizException(ErrorCode.LEDGER_ACCOUNT_NOT_FOUND, "账务账户不存在: " + line.accountNo());
             }
             Map<String, Object> account = rows.get(0);
             String accountCurrency = String.valueOf(account.get("currency"));
             String accountNetwork = String.valueOf(account.get("network"));
             String lineNetwork = line.network() == null ? "" : line.network();
             if (!accountCurrency.equals(line.currency()) || !accountNetwork.equals(lineNetwork)) {
-                throw new BizException("LEDGER_DIMENSION_MISMATCH",
+                throw new BizException(ErrorCode.LEDGER_DIMENSION_MISMATCH,
                         "分录币种/网络与账务账户不一致: " + line.accountNo());
             }
             result.add(account);
@@ -195,11 +204,11 @@ public class LedgerService {
         try {
             json = objectMapper.writeValueAsString(payload);
         } catch (JsonProcessingException e) {
-            throw new BizException("OUTBOX_SERIALIZE_FAILED", "事件序列化失败");
+            throw new BizException(ErrorCode.OUTBOX_SERIALIZE_FAILED, "事件序列化失败");
         }
         jdbc.update("INSERT INTO ledger_outbox (event_id, aggregate_type, aggregate_id, event_type, payload, "
                         + "publish_status, retry_count, created_at) VALUES (?, 'LEDGER', ?, 'LEDGER_POSTED', ?, 'NEW', 0, NOW(3))",
-                IdGen.no("EVT"), transactionNo, json);
+                IdGen.no(IdPrefix.EVENT.code()), transactionNo, json);
     }
 
     /**
@@ -214,12 +223,12 @@ public class LedgerService {
                         + "LEFT JOIN ledger_account_balance b ON b.ledger_account_id = la.id "
                         + "AND b.currency = la.currency AND b.network = la.network WHERE la.account_no = ?", accountNo);
         if (rows.isEmpty()) {
-            throw new BizException("LEDGER_ACCOUNT_NOT_FOUND", "账务账户不存在: " + accountNo);
+            throw new BizException(ErrorCode.LEDGER_ACCOUNT_NOT_FOUND, "账务账户不存在: " + accountNo);
         }
         Map<String, Object> row = new LinkedHashMap<>(rows.get(0));
         BigDecimal debit = new BigDecimal(String.valueOf(row.get("debit_total")));
         BigDecimal credit = new BigDecimal(String.valueOf(row.get("credit_total")));
-        BigDecimal balance = "DEBIT".equals(row.get("normal_side")) ? debit.subtract(credit) : credit.subtract(debit);
+        BigDecimal balance = EntryType.DEBIT.code().equals(row.get("normal_side")) ? debit.subtract(credit) : credit.subtract(debit);
         row.put("balance", balance);
         return row;
     }
@@ -228,7 +237,7 @@ public class LedgerService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT * FROM ledger_transaction WHERE transaction_no = ?", transactionNo);
         if (rows.isEmpty()) {
-            throw new BizException("TRANSACTION_NOT_FOUND", "账务交易不存在: " + transactionNo);
+            throw new BizException(ErrorCode.TRANSACTION_NOT_FOUND, "账务交易不存在: " + transactionNo);
         }
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));
         result.put("entries", jdbc.queryForList(
@@ -251,8 +260,8 @@ public class LedgerService {
     @Transactional
     public Map<String, Object> reverse(String transactionNo, String reason) {
         Map<String, Object> tx = getTransaction(transactionNo);
-        if (!"POSTED".equals(tx.get("transaction_status"))) {
-            throw new BizException("TRANSACTION_NOT_POSTED", "只有 POSTED 交易可以冲正");
+        if (!LedgerTransactionStatus.POSTED.code().equals(tx.get("transaction_status"))) {
+            throw new BizException(ErrorCode.TRANSACTION_NOT_POSTED, "只有 POSTED 交易可以冲正");
         }
         List<Map<String, Object>> entryRows = (List<Map<String, Object>>) tx.get("entries");
         List<EntryLine> reversed = new ArrayList<>();
@@ -262,16 +271,16 @@ public class LedgerService {
             reversed.add(new EntryLine(accountNo,
                     String.valueOf(e.get("currency")),
                     String.valueOf(e.get("network")),
-                    "DEBIT".equals(e.get("entry_type")) ? "CREDIT" : "DEBIT",
+                    EntryType.DEBIT.code().equals(e.get("entry_type")) ? EntryType.CREDIT.code() : EntryType.DEBIT.code(),
                     new BigDecimal(String.valueOf(e.get("amount"))),
                     "reversal: " + reason));
         }
         PostCommand cmd = new PostCommand(
                 String.valueOf(tx.get("business_type")),
                 String.valueOf(tx.get("business_no")),
-                "REVERSAL",
+                OperationType.REVERSAL.code(),
                 "REV:" + transactionNo,
-                "REVERSAL",
+                OperationType.REVERSAL.code(),
                 String.valueOf(tx.get("legal_entity")),
                 (String) tx.get("currency"),
                 reason,
@@ -296,7 +305,7 @@ public class LedgerService {
         for (Map<String, Object> row : rows) {
             BigDecimal debit = new BigDecimal(String.valueOf(row.get("debit_total")));
             BigDecimal credit = new BigDecimal(String.valueOf(row.get("credit_total")));
-            row.put("balance", "DEBIT".equals(row.get("normal_side")) ? debit.subtract(credit) : credit.subtract(debit));
+            row.put("balance", EntryType.DEBIT.code().equals(row.get("normal_side")) ? debit.subtract(credit) : credit.subtract(debit));
         }
         return rows;
     }
@@ -326,7 +335,6 @@ public class LedgerService {
     }
 
     public String platformAccountNo(String subjectCode, String legalEntity, String currency, String network) {
-        return "LA-PLATFORM-" + subjectCode + "-" + legalEntity + "-" + currency
-                + (network == null || network.isBlank() ? "" : "-" + network);
+        return LedgerAccountNo.platform(subjectCode, legalEntity, currency, network);
     }
 }

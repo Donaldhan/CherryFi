@@ -1,5 +1,7 @@
 package com.cherryfi.funds;
 
+import com.cherryfi.common.constant.SubjectCode;
+
 import com.cherryfi.common.Req;
 import java.util.List;
 import java.util.Map;
@@ -43,7 +45,7 @@ public class FundsController {
     @PostMapping("/holds/{holdNo}/commit")
     public Map<String, Object> commit(@PathVariable String holdNo, @RequestBody Map<String, Object> body) {
         return fundsService.commit(holdNo, Req.dec(body, "amount"), Req.str(body, "idempotencyKey"),
-                Req.strOr(body, "creditSubjectCode", "2002"));
+                Req.strOr(body, "creditSubjectCode", SubjectCode.MERCHANT_PAYABLE.code()));
     }
 
     @PostMapping("/credits")
@@ -55,7 +57,7 @@ public class FundsController {
                 Req.str(body, "businessType"),
                 Req.str(body, "businessNo"),
                 Req.str(body, "idempotencyKey"),
-                Req.strOr(body, "debitSubjectCode", "1101"));
+                Req.strOr(body, "debitSubjectCode", SubjectCode.PAYMENT_RECEIVABLE.code()));
     }
 
     @PostMapping("/debits")
@@ -67,7 +69,7 @@ public class FundsController {
                 Req.str(body, "businessType"),
                 Req.str(body, "businessNo"),
                 Req.str(body, "idempotencyKey"),
-                Req.strOr(body, "creditSubjectCode", "2002"));
+                Req.strOr(body, "creditSubjectCode", SubjectCode.MERCHANT_PAYABLE.code()));
     }
 
     @PostMapping("/transfers")

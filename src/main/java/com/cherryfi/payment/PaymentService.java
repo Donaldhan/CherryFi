@@ -1,5 +1,19 @@
 package com.cherryfi.payment;
 
+import com.cherryfi.common.constant.IdPrefix;
+
+import com.cherryfi.common.constant.AssetType;
+import com.cherryfi.common.constant.BusinessType;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.IdempotencyKeyPrefix;
+import com.cherryfi.common.constant.MockConstant;
+import com.cherryfi.common.constant.PaymentDirection;
+import com.cherryfi.common.constant.PaymentLedgerStatus;
+import com.cherryfi.common.constant.PaymentStatus;
+import com.cherryfi.common.constant.PaymentType;
+import com.cherryfi.common.constant.ProcessStatus;
+import com.cherryfi.common.constant.SubjectCode;
+
 import com.cherryfi.account.AccountService;
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
@@ -51,8 +65,8 @@ public class PaymentService {
         accountService.requireAssetOpen(accountId, assetId);
         String currency = String.valueOf(asset.get("asset_code"));
         String network = String.valueOf(asset.get("network"));
-        String paymentType = "CRYPTO".equals(asset.get("asset_type")) ? "CRYPTO_DEPOSIT" : "FIAT_DEPOSIT";
-        String paymentNo = IdGen.no("PAY");
+        String paymentType = AssetType.CRYPTO.code().equals(asset.get("asset_type")) ? PaymentType.CRYPTO_DEPOSIT.code() : PaymentType.FIAT_DEPOSIT.code();
+        String paymentNo = IdGen.no(IdPrefix.PAYMENT.code());
         jdbc.update("INSERT INTO payment_order (payment_no, legal_entity, user_id, direction, payment_type, status, "
                         + "source_account_id, destination_account_id, asset_id, currency_code, network, requested_amount, "
                         + "payment_amount, fee_amount, net_amount, refunded_amount, external_reference, risk_status, "
@@ -70,18 +84,18 @@ public class PaymentService {
     @Transactional
     public Map<String, Object> confirmDeposit(String paymentNo) {
         Map<String, Object> order = order(paymentNo);
-        if ("SUCCEEDED".equals(order.get("status"))) {
+        if (PaymentStatus.SUCCEEDED.code().equals(order.get("status"))) {
             return withLedgerNo(order);
         }
-        if (!List.of("READY", "PROCESSING", "RISK_PENDING").contains(String.valueOf(order.get("status")))) {
-            throw new BizException("PAYMENT_STATUS_INVALID", "当前状态不可确认: " + order.get("status"));
+        if (!List.of(PaymentStatus.READY.code(), PaymentStatus.PROCESSING.code(), PaymentStatus.RISK_PENDING.code()).contains(String.valueOf(order.get("status")))) {
+            throw new BizException(ErrorCode.PAYMENT_STATUS_INVALID, "当前状态不可确认: " + order.get("status"));
         }
         long accountId = ((Number) order.get("destination_account_id")).longValue();
         long assetId = ((Number) order.get("asset_id")).longValue();
         BigDecimal amount = new BigDecimal(String.valueOf(order.get("payment_amount")));
-        fundsService.credit(accountId, assetId, amount, "PAYMENT_DEPOSIT", paymentNo,
-                "PAY-DEP:" + paymentNo, "1101");
-        updateOrderStatus(paymentNo, "SUCCEEDED", "POSTED", String.valueOf(order.get("status")));
+        fundsService.credit(accountId, assetId, amount, BusinessType.PAYMENT_DEPOSIT.code(), paymentNo,
+                IdempotencyKeyPrefix.PAYMENT_DEPOSIT.code() + paymentNo, SubjectCode.PAYMENT_RECEIVABLE.code());
+        updateOrderStatus(paymentNo, PaymentStatus.SUCCEEDED.code(), PaymentLedgerStatus.POSTED.code(), String.valueOf(order.get("status")));
         return withLedgerNo(order(paymentNo));
     }
 
@@ -104,8 +118,8 @@ public class PaymentService {
         accountService.requireAssetOpen(accountId, assetId);
         String currency = String.valueOf(asset.get("asset_code"));
         String network = String.valueOf(asset.get("network"));
-        String paymentType = "CRYPTO".equals(asset.get("asset_type")) ? "CRYPTO_WITHDRAWAL" : "FIAT_WITHDRAWAL";
-        String paymentNo = IdGen.no("PAY");
+        String paymentType = AssetType.CRYPTO.code().equals(asset.get("asset_type")) ? PaymentType.CRYPTO_WITHDRAWAL.code() : PaymentType.FIAT_WITHDRAWAL.code();
+        String paymentNo = IdGen.no(IdPrefix.PAYMENT.code());
         jdbc.update("INSERT INTO payment_order (payment_no, legal_entity, user_id, direction, payment_type, status, "
                         + "source_account_id, destination_account_id, asset_id, currency_code, network, requested_amount, "
                         + "payment_amount, fee_amount, net_amount, refunded_amount, risk_status, ledger_status, "
@@ -114,15 +128,15 @@ public class PaymentService {
                         + "'NOT_POSTED', ?, 0, NOW(3), NOW(3))",
                 paymentNo, entity, userId, paymentType, accountId, assetId, currency, network,
                 amount, amount, amount, idempotencyKey);
-        Map<String, Object> hold = fundsService.hold(accountId, assetId, "PAYMENT_WITHDRAWAL", paymentNo,
-                amount, "PAY-WD-HOLD:" + paymentNo);
+        Map<String, Object> hold = fundsService.hold(accountId, assetId, BusinessType.PAYMENT_WITHDRAWAL.code(), paymentNo,
+                amount, IdempotencyKeyPrefix.PAYMENT_WITHDRAWAL_HOLD.code() + paymentNo);
         jdbc.update("UPDATE payment_order SET status = 'PROCESSING', funds_hold_no = ?, version = version + 1, "
                 + "updated_at = NOW(3) WHERE payment_no = ?", hold.get("holdNo"), paymentNo);
         jdbc.update("INSERT INTO payment_attempt (attempt_no, payment_no, channel_code, attempt_sequence, status, "
                         + "request_id, request_amount, submitted_at, created_at, updated_at) "
                         + "VALUES (?, ?, ?, 1, 'ACCEPTED', ?, ?, NOW(3), NOW(3), NOW(3))",
-                IdGen.no("ATT"), paymentNo, channelCode == null ? "MOCK_CHANNEL" : channelCode,
-                IdGen.no("REQ"), amount);
+                IdGen.no(IdPrefix.PAYMENT_ATTEMPT.code()), paymentNo, channelCode == null ? MockConstant.MOCK_CHANNEL : channelCode,
+                IdGen.no(IdPrefix.PAYMENT_REQUEST.code()), amount);
         return order(paymentNo);
     }
 
@@ -132,25 +146,25 @@ public class PaymentService {
     @Transactional
     public Map<String, Object> settleWithdrawal(String paymentNo, boolean success) {
         Map<String, Object> order = order(paymentNo);
-        if (List.of("SUCCEEDED", "FAILED").contains(String.valueOf(order.get("status")))) {
+        if (List.of(PaymentStatus.SUCCEEDED.code(), PaymentStatus.FAILED.code()).contains(String.valueOf(order.get("status")))) {
             return withLedgerNo(order);
         }
-        if (!"OUTBOUND".equals(order.get("direction"))) {
-            throw new BizException("PAYMENT_TYPE_INVALID", "只有出金订单可以结算");
+        if (!PaymentDirection.OUTBOUND.code().equals(order.get("direction"))) {
+            throw new BizException(ErrorCode.PAYMENT_TYPE_INVALID, "只有出金订单可以结算");
         }
         String holdNo = (String) order.get("funds_hold_no");
         if (holdNo == null) {
-            throw new BizException("HOLD_NOT_FOUND", "出金订单缺少冻结单");
+            throw new BizException(ErrorCode.HOLD_NOT_FOUND, "出金订单缺少冻结单");
         }
         BigDecimal amount = new BigDecimal(String.valueOf(order.get("payment_amount")));
         if (success) {
-            fundsService.commit(holdNo, amount, "PAY-WD-COMMIT:" + paymentNo, "1001");
-            updateOrderStatus(paymentNo, "SUCCEEDED", "POSTED", String.valueOf(order.get("status")));
+            fundsService.commit(holdNo, amount, IdempotencyKeyPrefix.PAYMENT_WITHDRAWAL_COMMIT.code() + paymentNo, SubjectCode.BANK_DEPOSIT.code());
+            updateOrderStatus(paymentNo, PaymentStatus.SUCCEEDED.code(), PaymentLedgerStatus.POSTED.code(), String.valueOf(order.get("status")));
             jdbc.update("UPDATE payment_attempt SET status = 'SUCCEEDED', completed_at = NOW(3), updated_at = NOW(3) "
                     + "WHERE payment_no = ?", paymentNo);
         } else {
-            fundsService.release(holdNo, amount, "PAY-WD-RELEASE:" + paymentNo);
-            updateOrderStatus(paymentNo, "FAILED", "RELEASED", String.valueOf(order.get("status")));
+            fundsService.release(holdNo, amount, IdempotencyKeyPrefix.PAYMENT_WITHDRAWAL_RELEASE.code() + paymentNo);
+            updateOrderStatus(paymentNo, PaymentStatus.FAILED.code(), PaymentLedgerStatus.RELEASED.code(), String.valueOf(order.get("status")));
             jdbc.update("UPDATE payment_attempt SET status = 'FAILED', error_code = 'CHANNEL_REJECTED', "
                     + "completed_at = NOW(3), updated_at = NOW(3) WHERE payment_no = ?", paymentNo);
         }
@@ -163,11 +177,11 @@ public class PaymentService {
     @Transactional
     public Map<String, Object> refund(String paymentNo, BigDecimal amount, String reason, String idempotencyKey) {
         Map<String, Object> order = order(paymentNo);
-        if (!"SUCCEEDED".equals(order.get("status"))) {
-            throw new BizException("PAYMENT_STATUS_INVALID", "只有成功订单可以退款");
+        if (!PaymentStatus.SUCCEEDED.code().equals(order.get("status"))) {
+            throw new BizException(ErrorCode.PAYMENT_STATUS_INVALID, "只有成功订单可以退款");
         }
-        if (!"INBOUND".equals(order.get("direction"))) {
-            throw new BizException("REFUND_NOT_SUPPORTED", "当前仅演示入金退款");
+        if (!PaymentDirection.INBOUND.code().equals(order.get("direction"))) {
+            throw new BizException(ErrorCode.REFUND_NOT_SUPPORTED, "当前仅演示入金退款");
         }
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT * FROM refund_order WHERE idempotency_key = ?", idempotencyKey);
@@ -179,9 +193,9 @@ public class PaymentService {
         BigDecimal paymentAmount = new BigDecimal(String.valueOf(order.get("payment_amount")));
         BigDecimal refunded = new BigDecimal(String.valueOf(order.get("refunded_amount")));
         if (refunded.add(amount).compareTo(paymentAmount) > 0) {
-            throw new BizException("REFUND_EXCEEDED", "退款金额超过原始可退款金额");
+            throw new BizException(ErrorCode.REFUND_EXCEEDED, "退款金额超过原始可退款金额");
         }
-        String refundNo = IdGen.no("REF");
+        String refundNo = IdGen.no(IdPrefix.REFUND.code());
         long accountId = ((Number) order.get("destination_account_id")).longValue();
         long assetId = ((Number) order.get("asset_id")).longValue();
         String currency = String.valueOf(order.get("currency_code"));
@@ -189,8 +203,8 @@ public class PaymentService {
                         + "currency, asset_id, account_id, idempotency_key, ledger_status, reason, version, created_at, updated_at) "
                         + "VALUES (?, ?, 'USER_REQUEST', 'PROCESSING', ?, 0, ?, ?, ?, ?, 'NOT_POSTED', ?, 0, NOW(3), NOW(3))",
                 refundNo, paymentNo, amount, currency, assetId, accountId, idempotencyKey, reason);
-        fundsService.debit(accountId, assetId, amount, "PAYMENT_REFUND", refundNo,
-                "PAY-REF-LEDGER:" + refundNo, "1101");
+        fundsService.debit(accountId, assetId, amount, BusinessType.PAYMENT_REFUND.code(), refundNo,
+                IdempotencyKeyPrefix.PAYMENT_REFUND.code() + refundNo, SubjectCode.PAYMENT_RECEIVABLE.code());
         jdbc.update("UPDATE payment_order SET refunded_amount = refunded_amount + ?, version = version + 1, "
                 + "updated_at = NOW(3) WHERE payment_no = ?", amount, paymentNo);
         jdbc.update("UPDATE refund_order SET status = 'SUCCEEDED', ledger_status = 'POSTED', updated_at = NOW(3) "
@@ -216,18 +230,18 @@ public class PaymentService {
                         + "signature_valid, process_status, received_at) VALUES (?, ?, ?, 'PAYMENT_NOTIFICATION', ?, 1, "
                         + "'PROCESSED', NOW(3))",
                 channelCode, eventId, paymentNo, eventStatus);
-        if ("SUCCEEDED".equalsIgnoreCase(eventStatus)) {
+        if (PaymentStatus.SUCCEEDED.code().equalsIgnoreCase(eventStatus)) {
             confirmDeposit(paymentNo);
-        } else if ("FAILED".equalsIgnoreCase(eventStatus) || "RETURNED".equalsIgnoreCase(eventStatus)) {
+        } else if (PaymentStatus.FAILED.code().equalsIgnoreCase(eventStatus) || PaymentStatus.RETURNED.code().equalsIgnoreCase(eventStatus)) {
             Map<String, Object> order = order(paymentNo);
-            if (!"SUCCEEDED".equals(order.get("status"))) {
-                updateOrderStatus(paymentNo, "FAILED", String.valueOf(order.get("ledger_status")),
+            if (!PaymentStatus.SUCCEEDED.code().equals(order.get("status"))) {
+                updateOrderStatus(paymentNo, PaymentStatus.FAILED.code(), String.valueOf(order.get("ledger_status")),
                         String.valueOf(order.get("status")));
             }
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("duplicated", false);
-        result.put("processStatus", "PROCESSED");
+        result.put("processStatus", ProcessStatus.PROCESSED.code());
         return result;
     }
 
@@ -235,7 +249,7 @@ public class PaymentService {
         List<Map<String, Object>> rows = jdbc.queryForList("SELECT * FROM payment_order WHERE payment_no = ?",
                 paymentNo);
         if (rows.isEmpty()) {
-            throw new BizException("PAYMENT_NOT_FOUND", "支付订单不存在: " + paymentNo);
+            throw new BizException(ErrorCode.PAYMENT_NOT_FOUND, "支付订单不存在: " + paymentNo);
         }
         return new LinkedHashMap<>(rows.get(0));
     }
@@ -261,7 +275,7 @@ public class PaymentService {
                         + "updated_at = NOW(3) WHERE payment_no = ? AND status = ?",
                 status, ledgerStatus, paymentNo, expectedStatus);
         if (rows == 0) {
-            throw new BizException("PAYMENT_STATUS_CONFLICT", "支付订单状态已被并发修改");
+            throw new BizException(ErrorCode.PAYMENT_STATUS_CONFLICT, "支付订单状态已被并发修改");
         }
     }
 
@@ -269,7 +283,7 @@ public class PaymentService {
         List<Map<String, Object>> rows = jdbc.queryForList(
                 "SELECT transaction_no FROM ledger_transaction WHERE business_no = ? AND business_type = ? "
                         + "ORDER BY id DESC LIMIT 1",
-                order.get("payment_no"), "INBOUND".equals(order.get("direction")) ? "PAYMENT_DEPOSIT" : "PAYMENT_WITHDRAWAL");
+                order.get("payment_no"), PaymentDirection.INBOUND.code().equals(order.get("direction")) ? BusinessType.PAYMENT_DEPOSIT.code() : BusinessType.PAYMENT_WITHDRAWAL.code());
         if (!rows.isEmpty()) {
             order.put("ledgerTransactionNo", rows.get(0).get("transaction_no"));
         }

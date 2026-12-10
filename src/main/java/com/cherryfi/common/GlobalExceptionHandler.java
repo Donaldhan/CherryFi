@@ -1,5 +1,7 @@
 package com.cherryfi.common;
 
+import com.cherryfi.common.constant.ErrorCode;
+
 import java.util.LinkedHashMap;
 import java.util.Map;
 import org.slf4j.Logger;
@@ -25,18 +27,18 @@ public class GlobalExceptionHandler {
 
     @ExceptionHandler(DuplicateKeyException.class)
     public ResponseEntity<Map<String, Object>> handleDuplicate(DuplicateKeyException ex) {
-        return ResponseEntity.status(HttpStatus.CONFLICT).body(body("DUPLICATE", "重复请求或唯一键冲突"));
+        return ResponseEntity.status(HttpStatus.CONFLICT).body(body(ErrorCode.DUPLICATE.code(), "重复请求或唯一键冲突"));
     }
 
     @ExceptionHandler(IllegalArgumentException.class)
     public ResponseEntity<Map<String, Object>> handleIllegalArgument(IllegalArgumentException ex) {
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body("INVALID_ARGUMENT", ex.getMessage()));
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body(ErrorCode.INVALID_ARGUMENT.code(), ex.getMessage()));
     }
 
     @ExceptionHandler(Exception.class)
     public ResponseEntity<Map<String, Object>> handleOther(Exception ex) {
         log.error("unexpected error", ex);
-        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(body("INTERNAL_ERROR", ex.getMessage()));
+        return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(body(ErrorCode.INTERNAL_ERROR.code(), ex.getMessage()));
     }
 
     private Map<String, Object> body(String code, String message) {

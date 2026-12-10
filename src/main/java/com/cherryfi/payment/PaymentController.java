@@ -1,5 +1,7 @@
 package com.cherryfi.payment;
 
+import com.cherryfi.common.constant.DefaultValue;
+
 import com.cherryfi.common.Req;
 import java.util.List;
 import java.util.Map;
@@ -37,7 +39,7 @@ public class PaymentController {
                 Req.lng(body, "assetId"),
                 Req.dec(body, "amount"),
                 feeRate,
-                Req.strOr(body, "legalEntity", "US_ENTITY"),
+                Req.strOr(body, "legalEntity", DefaultValue.LEGAL_ENTITY),
                 Req.str(body, "idempotencyKey"));
     }
 
@@ -58,7 +60,7 @@ public class PaymentController {
                 Req.lng(body, "accountId"),
                 Req.lng(body, "assetId"),
                 Req.dec(body, "amount"),
-                Req.strOr(body, "channelCode", "ACH_INBOUND"),
+                Req.strOr(body, "channelCode", DefaultValue.CHANNEL_ACH_INBOUND),
                 Req.str(body, "idempotencyKey"));
     }
 
@@ -69,7 +71,7 @@ public class PaymentController {
                 Req.lng(body, "accountId"),
                 Req.lng(body, "assetId"),
                 Req.dec(body, "amount"),
-                Req.strOr(body, "channelCode", "WIRE_OUTBOUND"),
+                Req.strOr(body, "channelCode", DefaultValue.CHANNEL_WIRE_OUTBOUND),
                 Req.str(body, "idempotencyKey"));
     }
 

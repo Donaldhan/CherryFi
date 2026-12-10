@@ -1,5 +1,6 @@
 package com.cherryfi.common;
 
+import com.cherryfi.common.constant.ErrorCode;
 import java.math.BigDecimal;
 import java.util.List;
 import java.util.Map;
@@ -15,7 +16,7 @@ public final class Req {
     public static String str(Map<String, Object> body, String key) {
         Object v = body.get(key);
         if (v == null || String.valueOf(v).isBlank()) {
-            throw new BizException("INVALID_ARGUMENT", "缺少参数: " + key);
+            throw new BizException(ErrorCode.INVALID_ARGUMENT, "缺少参数: " + key);
         }
         return String.valueOf(v).trim();
     }
@@ -30,7 +31,7 @@ public final class Req {
         try {
             return Long.parseLong(v);
         } catch (NumberFormatException e) {
-            throw new BizException("INVALID_ARGUMENT", "参数非法的数字: " + key);
+            throw new BizException(ErrorCode.INVALID_ARGUMENT, "参数非法的数字: " + key);
         }
     }
 
@@ -47,14 +48,14 @@ public final class Req {
         try {
             BigDecimal amount = new BigDecimal(v);
             if (amount.signum() <= 0) {
-                throw new BizException("INVALID_AMOUNT", "金额必须大于零: " + key);
+                throw new BizException(ErrorCode.INVALID_AMOUNT, "金额必须大于零: " + key);
             }
             if (amount.scale() > 18) {
-                throw new BizException("INVALID_AMOUNT", "金额精度超过 18 位: " + key);
+                throw new BizException(ErrorCode.INVALID_AMOUNT, "金额精度超过 18 位: " + key);
             }
             return amount;
         } catch (NumberFormatException e) {
-            throw new BizException("INVALID_AMOUNT", "金额格式非法: " + key);
+            throw new BizException(ErrorCode.INVALID_AMOUNT, "金额格式非法: " + key);
         }
     }
 
@@ -62,7 +63,7 @@ public final class Req {
     public static List<Long> longList(Map<String, Object> body, String key) {
         Object v = body.get(key);
         if (!(v instanceof List<?> list)) {
-            throw new BizException("INVALID_ARGUMENT", "缺少数组参数: " + key);
+            throw new BizException(ErrorCode.INVALID_ARGUMENT, "缺少数组参数: " + key);
         }
         return ((List<Object>) list).stream().map(o -> Long.parseLong(String.valueOf(o))).toList();
     }

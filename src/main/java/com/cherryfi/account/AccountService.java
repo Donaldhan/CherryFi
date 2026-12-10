@@ -1,5 +1,16 @@
 package com.cherryfi.account;
 
+import com.cherryfi.common.constant.IdPrefix;
+
+import com.cherryfi.common.constant.LedgerAccountNo;
+
+import com.cherryfi.common.constant.AccountStatus;
+import com.cherryfi.common.constant.AccountType;
+import com.cherryfi.common.constant.ErrorCode;
+import com.cherryfi.common.constant.HolderType;
+import com.cherryfi.common.constant.LedgerAccountType;
+import com.cherryfi.common.constant.SubjectCode;
+
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
 import java.util.LinkedHashMap;
@@ -26,15 +37,15 @@ public class AccountService {
     @Transactional
     public Map<String, Object> createAccount(String holderType, long holderId, String accountType,
                                              long legalEntityId, List<Long> assetIds) {
-        if (!List.of("USER", "ORGANIZATION").contains(holderType)) {
-            throw new BizException("INVALID_HOLDER_TYPE", "holderType 必须为 USER 或 ORGANIZATION");
+        if (!List.of(HolderType.USER.code(), HolderType.ORGANIZATION.code()).contains(holderType)) {
+            throw new BizException(ErrorCode.INVALID_HOLDER_TYPE, "holderType 必须为 USER 或 ORGANIZATION");
         }
         Integer entityCount = jdbc.queryForObject("SELECT COUNT(*) FROM legal_entity WHERE id = ?",
                 Integer.class, legalEntityId);
         if (entityCount == null || entityCount == 0) {
-            throw new BizException("LEGAL_ENTITY_NOT_FOUND", "法律实体不存在: " + legalEntityId);
+            throw new BizException(ErrorCode.LEGAL_ENTITY_NOT_FOUND, "法律实体不存在: " + legalEntityId);
         }
-        String accountNo = IdGen.no("ACC");
+        String accountNo = IdGen.no(IdPrefix.ACCOUNT.code());
         jdbc.update("INSERT INTO account (account_no, holder_type, holder_id, account_type, legal_entity_id, "
                         + "account_group_id, status, version, created_at, updated_at) "
                         + "VALUES (?, ?, ?, ?, ?, NULL, 'ACTIVE', 0, NOW(3), NOW(3))",
@@ -50,24 +61,24 @@ public class AccountService {
                             + "VALUES (?, ?, 0, 0, 0, 0, 0, 0, NOW(3))", accountId, assetId);
             // 预创建用户账务账户：可用资金负债 2001、冻结资金负债 2003
             String entityCode = legalEntityCode(legalEntityId);
-            ensureUserLedgerAccount(accountId, assetId, "2001", "USER_AVAILABLE_LIABILITY",
+            ensureUserLedgerAccount(accountId, assetId, SubjectCode.USER_AVAILABLE_LIABILITY, LedgerAccountType.USER_AVAILABLE_LIABILITY.code(),
                     entityCode, String.valueOf(asset.get("asset_code")), String.valueOf(asset.get("network")));
-            ensureUserLedgerAccount(accountId, assetId, "2003", "USER_FROZEN_LIABILITY",
+            ensureUserLedgerAccount(accountId, assetId, SubjectCode.USER_FROZEN_LIABILITY, LedgerAccountType.USER_FROZEN_LIABILITY.code(),
                     entityCode, String.valueOf(asset.get("asset_code")), String.valueOf(asset.get("network")));
         }
         return detail(accountId);
     }
 
-    private void ensureUserLedgerAccount(long accountId, long assetId, String subjectCode, String accountType,
+    private void ensureUserLedgerAccount(long accountId, long assetId, SubjectCode subject, String accountType,
                                          String legalEntity, String currency, String network) {
-        String accountNo = "LA-USER-" + accountId + "-" + assetId + "-" + subjectCode;
+        String accountNo = LedgerAccountNo.user(accountId, assetId, subject);
         Integer exists = jdbc.queryForObject("SELECT COUNT(*) FROM ledger_account WHERE account_no = ?",
                 Integer.class, accountNo);
         if (exists != null && exists > 0) {
             return;
         }
         Long subjectId = jdbc.queryForObject("SELECT id FROM ledger_subject WHERE subject_code = ?",
-                Long.class, subjectCode);
+                Long.class, subject.code());
         jdbc.update("INSERT INTO ledger_account (account_no, subject_id, owner_type, owner_id, account_type, "
                         + "legal_entity, currency, network, status, created_at, updated_at) "
                         + "VALUES (?, ?, 'USER', ?, ?, ?, ?, ?, 'ACTIVE', NOW(3), NOW(3))",
@@ -79,7 +90,7 @@ public class AccountService {
                 "SELECT id, asset_code, asset_name, asset_type, network, decimals FROM asset_master WHERE id = ?",
                 assetId);
         if (rows.isEmpty()) {
-            throw new BizException("ASSET_NOT_FOUND", "资产不存在: " + assetId);
+            throw new BizException(ErrorCode.ASSET_NOT_FOUND, "资产不存在: " + assetId);
         }
         return rows.get(0);
     }
@@ -90,15 +101,15 @@ public class AccountService {
                         + "a.status, a.version, le.entity_code FROM account a "
                         + "JOIN legal_entity le ON le.id = a.legal_entity_id WHERE a.id = ?", accountId);
         if (rows.isEmpty()) {
-            throw new BizException("ACCOUNT_NOT_FOUND", "账户不存在: " + accountId);
+            throw new BizException(ErrorCode.ACCOUNT_NOT_FOUND, "账户不存在: " + accountId);
         }
         return rows.get(0);
     }
 
     public void requireActiveAccount(long accountId) {
         Map<String, Object> row = accountRow(accountId);
-        if (!"ACTIVE".equals(row.get("status"))) {
-            throw new BizException("ACCOUNT_NOT_ACTIVE", "账户状态不允许资金操作: " + row.get("status"));
+        if (!AccountStatus.ACTIVE.code().equals(row.get("status"))) {
+            throw new BizException(ErrorCode.ACCOUNT_NOT_ACTIVE, "账户状态不允许资金操作: " + row.get("status"));
         }
     }
 
@@ -109,7 +120,7 @@ public class AccountService {
         Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM account_asset "
                 + "WHERE account_id = ? AND asset_id = ? AND status = 'ACTIVE'", Integer.class, accountId, assetId);
         if (count == null || count == 0) {
-            throw new BizException("ASSET_NOT_OPEN", "账户未开通该资产: account=" + accountId + ", asset=" + assetId);
+            throw new BizException(ErrorCode.ASSET_NOT_OPEN, "账户未开通该资产: account=" + accountId + ", asset=" + assetId);
         }
     }
 
@@ -117,7 +128,7 @@ public class AccountService {
         List<String> rows = jdbc.queryForList("SELECT entity_code FROM legal_entity WHERE id = ?",
                 String.class, legalEntityId);
         if (rows.isEmpty()) {
-            throw new BizException("LEGAL_ENTITY_NOT_FOUND", "法律实体不存在: " + legalEntityId);
+            throw new BizException(ErrorCode.LEGAL_ENTITY_NOT_FOUND, "法律实体不存在: " + legalEntityId);
         }
         return rows.get(0);
     }
@@ -133,7 +144,7 @@ public class AccountService {
                         + "FROM account_balance b JOIN asset_master am ON am.id = b.asset_id "
                         + "WHERE b.account_id = ? AND b.asset_id = ?", accountId, assetId);
         if (rows.isEmpty()) {
-            throw new BizException("BALANCE_NOT_FOUND", "账户资产余额不存在");
+            throw new BizException(ErrorCode.BALANCE_NOT_FOUND, "账户资产余额不存在");
         }
         return rows.get(0);
     }
@@ -158,8 +169,8 @@ public class AccountService {
     public Map<String, Object> tradingSummary(long accountId) {
         Map<String, Object> account = accountRow(accountId);
         String accountType = String.valueOf(account.get("account_type"));
-        if (!List.of("TRADING", "UNIFIED_TRADING").contains(accountType)) {
-            throw new BizException("NOT_TRADING_ACCOUNT", "账户不是交易账户: " + accountType);
+        if (!List.of(AccountType.TRADING.code(), AccountType.UNIFIED_TRADING.code()).contains(accountType)) {
+            throw new BizException(ErrorCode.NOT_TRADING_ACCOUNT, "账户不是交易账户: " + accountType);
         }
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("accountId", accountId);

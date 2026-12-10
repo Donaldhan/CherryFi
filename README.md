@@ -480,6 +480,28 @@ bash scripts/run-all.sh
 
 本机场景可用 `MYSQL_BIN` 指定客户端路径（如 `/opt/homebrew/opt/mysql@5.7/bin/mysql`），用 `APP_PORT` 覆盖应用端口（默认 8080）。SQL 不变量校验会同时检查执行退出码与 37 项检查的完整性，任何一项不满足都会判定验证失败。
 
+### 6.4 常量字典
+
+常量统一收敛在 `com.cherryfi.common.constant`。数据库仍存储字符串，API 请求/响应取值不变；SQL 脚本与 Flyway 迁移保留字面量以保持可独立执行，Java 侧以枚举为唯一来源。
+
+| 枚举 / 常量类 | 用途 | 关键取值 |
+|---|---|---|
+| `SubjectCode` | 会计科目 | 1001 银行存款、1002 链上钱包资产、1101 支付渠道应收、2001 用户可用负债、2002 商户待结算、2003 用户冻结负债、4001 兑换收入、4002 提币手续费收入、4003 商户收款手续费收入、5001 支付手续费支出、5002 链上网络手续费 |
+| `EntryType` | 借贷方向 | DEBIT / CREDIT |
+| `BusinessType` | 业务类型 | CHAIN_DEPOSIT、CHAIN_WITHDRAWAL、CHAIN_WITHDRAWAL_GAS、CHAIN_SWEEP_GAS、INTERNAL_TRANSFER、FUNDING_TO_TRADING、TRADING_TO_FUNDING、QR_PAYMENT、CARD_AUTHORIZATION、CARD_REFUND、PAYMENT_DEPOSIT、PAYMENT_WITHDRAWAL、PAYMENT_REFUND |
+| `BusinessEventType` / `OperationType` | 账务事件 / 资金操作 | HOLD、RELEASE、COMMIT、POST、GAS_FEE；HOLD、RELEASE、COMMIT、CREDIT、DEBIT、TRANSFER、REVERSAL |
+| `HoldStatus` / `WithdrawalStatus` | 冻结单 / 提币单状态 | ACTIVE、PARTIALLY_RELEASED、RELEASED、PARTIALLY_CONSUMED、CONSUMED；FROZEN、BROADCASTED、CONFIRMED、FAILED |
+| `PaymentStatus` / `PaymentLedgerStatus` | 支付单业务 / 账务状态 | READY、PROCESSING、RISK_PENDING、SUCCEEDED、FAILED、RETURNED；NOT_POSTED、PENDING、POSTED、RELEASED |
+| `QrPaymentStatus` / `CardAuthorizationStatus` | 扫码单 / 卡授权状态 | CREATED、PAID；AUTHORIZED、PARTIALLY_CAPTURED、CLEARED、REVERSED |
+| `ReconciliationTaskType` / `DifferenceType` | 对账类型 / 差异类型 | 9 类检查 + ALL；26 类差异，枚举内置默认严重级别 |
+| `HolderType` / `AccountType` / `LedgerAccountType` | 持有人 / 账户 / 账务账户类型 | USER、ORGANIZATION、MERCHANT、PLATFORM；FUNDING、TRADING、UNIFIED_TRADING |
+| `AssetType` / `Stablecoin` | 资产类型 / 稳定币范围 | CRYPTO、FIAT；USDT、USDC |
+| `AccountStatus` / `ChainStatus` / `ExternalReconcileStatus` | 账户 / 链上 / 外部流水状态 | ACTIVE；CONFIRMED；MATCHED、PENDING |
+| `IdempotencyKeyPrefix` / `IdPrefix` | 幂等键 / 业务编号前缀 | CHAIN-DEP:、CHAIN-WD-HOLD:、QR-PAY:、PAY-DEP:、CARD-HOLD: 等；ACC、HOLD、FOP、CWD、QRP、LTX 等 |
+| `ErrorCode` | 业务错误码 | 与 API 错误响应 `code` 字段取值一致 |
+| `LedgerAccountNo` / `MockConstant` / `DefaultValue` | 账户号规则 / 演示常量 / 默认值 | LA-USER-、LA-MERCHANT-、LA-PLATFORM-；确认数 12、热钱包前缀；US_ENTITY、USD |
+
+
 或分别执行：
 
 ```bash
