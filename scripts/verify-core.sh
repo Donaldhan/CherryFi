@@ -275,12 +275,20 @@ TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"ALL\",\"legalEntityId\"
 TASK_NO="$(echo "$TASK" | jget task_no)"
 RESULT="$(http POST "/reconciliation/tasks/$TASK_NO/run")"
 assert_eq "对账差异数" "$(echo "$RESULT" | jget difference_count)" "0"
-assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "6"
-assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "6"
+assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "8"
+assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "8"
 
 CHAIN_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"CHAIN\",\"legalEntityId\":1}")"
 CHAIN_TASK_NO="$(echo "$CHAIN_TASK" | jget task_no)"
 assert_eq "链上对账差异数" "$(http POST "/reconciliation/tasks/$CHAIN_TASK_NO/run" | jget difference_count)" "0"
+
+GL_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"GL_DETAIL\",\"legalEntityId\":1}")"
+GL_TASK_NO="$(echo "$GL_TASK" | jget task_no)"
+assert_eq "总账明细账差异数" "$(http POST "/reconciliation/tasks/$GL_TASK_NO/run" | jget difference_count)" "0"
+
+TRIAL_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"TRIAL_BALANCE\",\"legalEntityId\":1}")"
+TRIAL_TASK_NO="$(echo "$TRIAL_TASK" | jget task_no)"
+assert_eq "试算平衡差异数" "$(http POST "/reconciliation/tasks/$TRIAL_TASK_NO/run" | jget difference_count)" "0"
 
 TMP_BODY="$(mktemp)"
 CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/reconciliation/tasks" \

@@ -15,8 +15,8 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 对账服务：从多个独立数据维度发现差异，但不对历史分录做直接修改。
  *
- * <p>支持 6 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
- * 外部流水未匹配、链上地址余额与 1002 账务的勾稽。</p>
+ * <p>支持 8 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
+ * 外部流水未匹配、链上地址余额勾稽、总账-明细账勾稽、试算平衡。</p>
  * <p>任务统计：{@code total_count} 为执行的检查项数，{@code matched_count} 为无差异的检查项数，
  * {@code difference_count} 为差异条数。</p>
  */
@@ -24,7 +24,8 @@ import org.springframework.transaction.annotation.Transactional;
 public class ReconciliationService {
 
     private static final Set<String> TASK_TYPES = Set.of(
-            "LEDGER_BALANCE", "TX_ENTRY", "ACCOUNT_LEDGER", "BUSINESS_LEDGER", "BANK", "CHAIN", "ALL");
+            "LEDGER_BALANCE", "TX_ENTRY", "ACCOUNT_LEDGER", "BUSINESS_LEDGER", "BANK", "CHAIN",
+            "GL_DETAIL", "TRIAL_BALANCE", "ALL");
 
     private final JdbcTemplate jdbc;
 
@@ -109,6 +110,22 @@ public class ReconciliationService {
         if (all || "CHAIN".equals(type)) {
             before = diffs.size();
             checkChainBalance(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
+        }
+        if (all || "GL_DETAIL".equals(type)) {
+            before = diffs.size();
+            checkGeneralLedger(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
+        }
+        if (all || "TRIAL_BALANCE".equals(type)) {
+            before = diffs.size();
+            checkTrialBalance(diffs);
             checks++;
             if (diffs.size() == before) {
                 matchedChecks++;
@@ -315,6 +332,84 @@ public class ReconciliationService {
             diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + parts[1],
                     parts[0], entry.getValue(), BigDecimal.ZERO));
         }
+    }
+
+    /**
+     * 总账-明细账勾稽：以分录汇总推算的总账余额，与明细账余额快照按科目汇总后比对。
+     *
+     * <p>两侧来源不同（分录事实 vs 余额快照更新路径），可发现快照漂移或漏更新。</p>
+     */
+    private void checkGeneralLedger(List<Diff> diffs) {
+        Map<String, BigDecimal[]> generalLedger = new LinkedHashMap<>();
+        List<Map<String, Object>> entryRows = jdbc.queryForList(
+                "SELECT la.legal_entity, e.currency, e.network, la.subject_id, "
+                        + "SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount ELSE 0 END) AS debit_total, "
+                        + "SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE 0 END) AS credit_total "
+                        + "FROM ledger_entry e JOIN ledger_account la ON la.id = e.ledger_account_id "
+                        + "GROUP BY la.legal_entity, e.currency, e.network, la.subject_id");
+        for (Map<String, Object> row : entryRows) {
+            generalLedger.put(glKey(row), new BigDecimal[]{dec(row.get("debit_total")), dec(row.get("credit_total"))});
+        }
+        List<Map<String, Object>> detailRows = jdbc.queryForList(
+                "SELECT la.legal_entity, la.currency, la.network, la.subject_id, "
+                        + "SUM(lb.debit_total) AS debit_total, SUM(lb.credit_total) AS credit_total "
+                        + "FROM ledger_account la JOIN ledger_account_balance lb ON lb.ledger_account_id = la.id "
+                        + "AND lb.currency = la.currency AND lb.network = la.network "
+                        + "GROUP BY la.legal_entity, la.currency, la.network, la.subject_id");
+        for (Map<String, Object> row : detailRows) {
+            String key = glKey(row);
+            BigDecimal[] gl = generalLedger.remove(key);
+            BigDecimal glDebit = gl == null ? BigDecimal.ZERO : gl[0];
+            BigDecimal glCredit = gl == null ? BigDecimal.ZERO : gl[1];
+            BigDecimal detailDebit = dec(row.get("debit_total"));
+            BigDecimal detailCredit = dec(row.get("credit_total"));
+            String businessNo = "GL:" + row.get("legal_entity") + "/SUBJECT:" + row.get("subject_id");
+            if (glDebit.compareTo(detailDebit) != 0) {
+                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL", businessNo + "/DEBIT",
+                        String.valueOf(row.get("currency")), glDebit, detailDebit));
+            }
+            if (glCredit.compareTo(detailCredit) != 0) {
+                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL", businessNo + "/CREDIT",
+                        String.valueOf(row.get("currency")), glCredit, detailCredit));
+            }
+        }
+        for (Map.Entry<String, BigDecimal[]> entry : generalLedger.entrySet()) {
+            String[] parts = entry.getKey().split("\\|", 4);
+            if (entry.getValue()[0].signum() != 0) {
+                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL",
+                        "GL:" + parts[0] + "/SUBJECT:" + parts[3] + "/DEBIT", parts[1], entry.getValue()[0],
+                        BigDecimal.ZERO));
+            }
+            if (entry.getValue()[1].signum() != 0) {
+                diffs.add(new Diff("GL_DETAIL_MISMATCH", "CRITICAL",
+                        "GL:" + parts[0] + "/SUBJECT:" + parts[3] + "/CREDIT", parts[1], entry.getValue()[1],
+                        BigDecimal.ZERO));
+            }
+        }
+    }
+
+    /**
+     * 试算平衡：按法律实体 + 币种 + 网络，借方发生额必须等于贷方发生额。
+     */
+    private void checkTrialBalance(List<Diff> diffs) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT la.legal_entity, e.currency, e.network, "
+                        + "SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount ELSE 0 END) AS debit_total, "
+                        + "SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE 0 END) AS credit_total "
+                        + "FROM ledger_entry e JOIN ledger_account la ON la.id = e.ledger_account_id "
+                        + "GROUP BY la.legal_entity, e.currency, e.network "
+                        + "HAVING debit_total <> credit_total");
+        for (Map<String, Object> row : rows) {
+            diffs.add(new Diff("TRIAL_BALANCE_MISMATCH", "CRITICAL",
+                    "TRIAL:" + row.get("legal_entity") + "/" + row.get("network"),
+                    String.valueOf(row.get("currency")), dec(row.get("debit_total")),
+                    dec(row.get("credit_total"))));
+        }
+    }
+
+    private String glKey(Map<String, Object> row) {
+        return row.get("legal_entity") + "|" + row.get("currency") + "|" + row.get("network")
+                + "|" + row.get("subject_id");
     }
 
     private String key(Object currency, Object network) {

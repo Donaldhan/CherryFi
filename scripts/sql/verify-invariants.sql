@@ -59,6 +59,15 @@ FROM (
        OR b.credit_total <> COALESCE(e.credit_total, 0)
 ) diff;
 
+SELECT 'ledger_trial_balance' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT la.legal_entity, e.currency, e.network
+    FROM ledger_entry e JOIN ledger_account la ON la.id = e.ledger_account_id
+    GROUP BY la.legal_entity, e.currency, e.network
+    HAVING SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount ELSE 0 END)
+         <> SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE 0 END)
+) t;
+
 SELECT 'account_vs_ledger_liability' AS check_name, COUNT(*) AS violations
 FROM (
     SELECT ab.account_id, ab.asset_id

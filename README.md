@@ -133,6 +133,7 @@ erDiagram
 
 关键约束：
 
+- **明细账**为 `ledger_account` + `ledger_entry` + `ledger_account_balance`；**总账**未物化，按 `subject_id` 从分录/明细余额汇总推导，`GL_DETAIL` 对账负责两层勾稽。
 - 每笔 `ledger_transaction` 按**币种**借贷平衡，金额必须大于零。
 - 业务唯一键 `(legal_entity, business_type, business_no, business_event_type)` 防止重复记账。
 - `ledger_entry` 不可 UPDATE/DELETE，错误通过**反向分录冲正**。
@@ -304,7 +305,7 @@ WHERE account_id = ? AND asset_id = ?
 
 ### 4.5 对账
 
-`ReconciliationService` 支持 6 类检查，`ALL` 表示全部执行；未知类型直接返回 `TASK_TYPE_UNSUPPORTED`：
+`ReconciliationService` 支持 8 类检查，`ALL` 表示全部执行；未知类型直接返回 `TASK_TYPE_UNSUPPORTED`：
 
 | 类型 | 检查内容 |
 | --- | --- |
@@ -314,6 +315,8 @@ WHERE account_id = ? AND asset_id = ?
 | `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录 |
 | `BANK` | 外部流水 `PENDING` 未匹配 |
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
+| `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
+| `TRIAL_BALANCE` | 试算平衡：按法律实体 + 币种 + 网络，借方发生额合计必须等于贷方发生额合计 |
 
 `CHAIN` 口径：平台地址流入按金额、流出按 `金额 + 网络手续费` 计，与提币贷记 1002 的口径一致；归集发生在两个平台地址之间，净影响为 0。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。
 
@@ -425,7 +428,7 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
-- 全量对账执行 6 类检查、差异数为 0，`CHAIN` 对账差异为 0，未知对账类型被拒绝；
+- 全量对账执行 8 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
 - SQL 层 18 项不变量全部为 0。
 
@@ -490,6 +493,7 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 - 真实 Kafka 集群（Outbox 表 + 日志发布器，接口保持可替换）。
 - 完整 KYC/KYB/AML/制裁筛查流程。
 - Exchange 的报价、成交、做市商对接。
+- 总账科目层级上卷与账期关账余额结转；`ledger_period` 仅建表，未接入校验与结转。
 - 统一交易账户的跨资产折算、保证金率、统一购买力与风控限额；当前仅支持同资产账户间划转与按资产余额汇总。
 
 扩展方向：
@@ -501,4 +505,5 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 5. 接入真实签名服务与节点广播，在现有 `FROZEN → BROADCASTED → CONFIRMED/FAILED` 上补充 `APPROVING/SIGNING` 审批与 REORG 回滚。
 6. 将 `wallet` / `wallet_address` 接入真实托管：地址分配、地址-用户绑定、归集阈值与自动归集调度。
 7. 统一交易账户引入折价率/保证金模型，计算跨资产统一购买力并接入交易风控。
-8. 增加账期关账、批量过账、余额影子表重建与差异工单审批。
+8. 实现科目层级上卷（`ledger_subject.parent_id`）与账期关账/余额结转，并扩展 `PERIOD` 对账校验。
+9. 增加批量过账、余额影子表重建与差异工单审批。
