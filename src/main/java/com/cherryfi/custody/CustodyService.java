@@ -21,6 +21,8 @@ import org.springframework.transaction.annotation.Transactional;
  *       通过 Funds 入账（借方 1002 链上钱包资产），并写外部流水；</li>
  *   <li><b>提币</b>：创建提币单并冻结 {@code amount + fee_amount}，模拟广播写入 {@code tx_hash}，
  *       确认时扣减冻结并贷记 1002，失败时释放冻结。</li>
+ *   <li><b>归集</b>：平台自有地址之间的链上划转，只记录链上交易与地址余额，不改变客户负债和 1002 总额，
+ *       因此<b>不产生账务分录</b>。</li>
  * </ul>
  * <p>所有资金变更仍统一经 FundsService，在同一 MySQL 事务内完成余额、分录与外部流水。</p>
  */
@@ -260,6 +262,83 @@ public class CustodyService {
     }
 
     // ------------------------------------------------------------------
+    // 钱包归集
+    // ------------------------------------------------------------------
+
+    /**
+     * 模拟一笔平台自有地址之间的链上归集（如充值地址 → 热钱包）。
+     *
+     * <p>归集不改变客户负债与 1002 链上钱包资产总额，只记录链上交易与地址余额，因此不写账务分录。</p>
+     */
+    @Transactional
+    public Map<String, Object> sweep(long assetId, String chainId, String fromAddress, String toAddress,
+                                     BigDecimal amount, String txHash, Long blockNumber) {
+        Map<String, Object> asset = requireChainAsset(assetId, chainId);
+        if (fromAddress.equals(toAddress)) {
+            throw new BizException("INVALID_SWEEP", "归集转出与转入地址不能相同");
+        }
+        List<Map<String, Object>> existing = jdbc.queryForList(
+                "SELECT * FROM blockchain_transaction WHERE chain_id = ? AND tx_hash = ? AND event_index = 0",
+                chainId, txHash);
+        if (!existing.isEmpty()) {
+            Map<String, Object> result = new LinkedHashMap<>(existing.get(0));
+            result.put("assetCode", asset.get("asset_code"));
+            result.put("idempotent", true);
+            result.put("ledgerImpact", "NONE");
+            return result;
+        }
+        BigDecimal fromBalance = addressNet(assetId, chainId, fromAddress);
+        if (fromBalance.compareTo(amount) < 0) {
+            throw new BizException("SWEEP_EXCEEDED",
+                    "归集金额超过地址余额: 余额=" + fromBalance + ", 请求=" + amount);
+        }
+        String eventType = hasContractAddress(assetId) ? "TOKEN_TRANSFER" : "NATIVE_TRANSFER";
+        jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
+                        + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
+                        + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0, ?, 'CONFIRMED', NOW(3), NOW(3))",
+                chainId, txHash, blockNumber, fromAddress, toAddress, assetId, amount, MOCK_CONFIRMATIONS);
+        jdbc.update("INSERT INTO blockchain_event (chain_id, tx_hash, event_index, event_type, asset_id, "
+                        + "from_address, to_address, amount, block_number, confirmation_status, created_at) "
+                        + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3))",
+                chainId, txHash, eventType, assetId, fromAddress, toAddress, amount, blockNumber);
+
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("chainId", chainId);
+        result.put("txHash", txHash);
+        result.put("assetId", assetId);
+        result.put("assetCode", asset.get("asset_code"));
+        result.put("fromAddress", fromAddress);
+        result.put("toAddress", toAddress);
+        result.put("amount", amount);
+        result.put("status", "CONFIRMED");
+        result.put("ledgerImpact", "NONE");
+        result.put("idempotent", false);
+        return result;
+    }
+
+    /**
+     * 地址余额视图：按 {@code blockchain_transaction} 汇总流入减流出，仅用于演示归集前后分布。
+     */
+    public Map<String, Object> addressBalance(long assetId, String chainId, String address) {
+        Map<String, Object> asset = requireChainAsset(assetId, chainId);
+        BigDecimal inflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
+                        + "WHERE chain_id = ? AND asset_id = ? AND status = 'CONFIRMED' AND to_address = ?",
+                BigDecimal.class, chainId, assetId, address);
+        BigDecimal outflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
+                        + "WHERE chain_id = ? AND asset_id = ? AND status = 'CONFIRMED' AND from_address = ?",
+                BigDecimal.class, chainId, assetId, address);
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("address", address);
+        result.put("chainId", chainId);
+        result.put("assetId", assetId);
+        result.put("assetCode", asset.get("asset_code"));
+        result.put("inflow", inflow);
+        result.put("outflow", outflow);
+        result.put("balance", inflow.subtract(outflow));
+        return result;
+    }
+
+    // ------------------------------------------------------------------
     // 内部方法
     // ------------------------------------------------------------------
 
@@ -267,6 +346,20 @@ public class CustodyService {
      * 校验链上账户上下文：资产为 CRYPTO、链与资产网络一致、用户账户且已开通该资产。
      */
     private Map<String, Object> requireChainAccount(long accountId, long assetId, String chainId) {
+        Map<String, Object> asset = requireChainAsset(assetId, chainId);
+        Map<String, Object> account = accountService.accountRow(accountId);
+        if (!"USER".equals(String.valueOf(account.get("holder_type")))) {
+            throw new BizException("INVALID_ACCOUNT_HOLDER", "链上业务只能操作用户账户");
+        }
+        accountService.requireActiveAccount(accountId);
+        accountService.requireAssetOpen(accountId, assetId);
+        return asset;
+    }
+
+    /**
+     * 校验资产为数字资产且链与资产网络一致。
+     */
+    private Map<String, Object> requireChainAsset(long assetId, String chainId) {
         Map<String, Object> asset = accountService.asset(assetId);
         String currency = String.valueOf(asset.get("asset_code"));
         String network = String.valueOf(asset.get("network"));
@@ -277,13 +370,20 @@ public class CustodyService {
             throw new BizException("CHAIN_MISMATCH",
                     "资产 " + currency + " 属于网络 " + network + "，与请求的 " + chainId + " 不一致");
         }
-        Map<String, Object> account = accountService.accountRow(accountId);
-        if (!"USER".equals(String.valueOf(account.get("holder_type")))) {
-            throw new BizException("INVALID_ACCOUNT_HOLDER", "链上业务只能操作用户账户");
-        }
-        accountService.requireActiveAccount(accountId);
-        accountService.requireAssetOpen(accountId, assetId);
         return asset;
+    }
+
+    /**
+     * 地址净余额 = 确认态链上交易流入 - 流出。
+     */
+    private BigDecimal addressNet(long assetId, String chainId, String address) {
+        BigDecimal inflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
+                        + "WHERE chain_id = ? AND asset_id = ? AND status = 'CONFIRMED' AND to_address = ?",
+                BigDecimal.class, chainId, assetId, address);
+        BigDecimal outflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
+                        + "WHERE chain_id = ? AND asset_id = ? AND status = 'CONFIRMED' AND from_address = ?",
+                BigDecimal.class, chainId, assetId, address);
+        return inflow.subtract(outflow);
     }
 
     private String ledgerNoOf(String businessType, String businessNo) {

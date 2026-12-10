@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # =====================================================================
 # 核心资金链路端到端验证
-# 覆盖：法币入金 -> 链上充值 Mock -> 链上提币 Mock -> 冻结 -> 部分扣款 -> 释放
-#       -> 幂等重放 -> 内部转账 -> 出金成功/失败 -> 卡授权/清算/退款 -> 对账差异
+# 覆盖：法币入金 -> 链上充值 Mock -> 链上提币 Mock -> 钱包归集 Mock -> 冻结
+#       -> 部分扣款 -> 释放 -> 幂等重放 -> 内部转账 -> 出金成功/失败
+#       -> 卡授权/清算/退款 -> 对账差异
 # 依赖：应用已启动（默认 http://localhost:8080），curl、python3
 # =====================================================================
 set -uo pipefail
@@ -122,6 +123,46 @@ http POST "/custody/withdrawals/$CWD2_NO/broadcast" "{\"txHash\":\"0xwdfail$RUN\
 assert_eq "提币失败状态" "$(http POST "/custody/withdrawals/$CWD2_NO/fail" | jget status)" "FAILED"
 assert_eq "提币失败后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "0"
 assert_eq "提币失败后总余额" "$(bal "$ACC_C" 8 total_balance)" "210"
+
+echo "== 2d. 钱包归集 Mock（充值地址 -> 热钱包）=="
+addr_bal() {
+  http GET "/custody/addresses/$1/balance?assetId=8&chainId=ETHEREUM" | python3 -c '
+import sys, json, decimal
+d = json.load(sys.stdin, parse_float=decimal.Decimal)
+print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
+'
+}
+ledger_1002_usdc() {
+  http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-1002-" | python3 -c '
+import sys, json, decimal
+rows = json.load(sys.stdin, parse_float=decimal.Decimal)
+total = sum((decimal.Decimal(str(r["debit_total"])) for r in rows if r["currency"] == "USDC"), decimal.Decimal(0))
+print(format(total.normalize(), "f"))
+'
+}
+DEP_ADDR="MOCK-DEPOSIT-$ACC_C"
+HOT_ADDR="MOCK-HOT-WALLET-ETHEREUM"
+L1002_BEFORE="$(ledger_1002_usdc)"
+assert_eq "归集前充值地址余额" "$(addr_bal "$DEP_ADDR")" "250.5"
+HOT_BEFORE="$(addr_bal "$HOT_ADDR")"
+HOT_EXPECTED="$(python3 -c 'import sys, decimal; print(format(decimal.Decimal(sys.argv[1]) + decimal.Decimal("200"), "f"))' "$HOT_BEFORE")"
+
+SWEEP_BODY="{\"assetId\":8,\"chainId\":\"ETHEREUM\",\"fromAddress\":\"$DEP_ADDR\",\"toAddress\":\"$HOT_ADDR\",\"amount\":\"200\",\"txHash\":\"0xsweep$RUN\",\"blockNumber\":19000001}"
+assert_eq "归集交易状态" "$(http POST /custody/sweeps "$SWEEP_BODY" | jget status)" "CONFIRMED"
+assert_eq "归集后充值地址余额" "$(addr_bal "$DEP_ADDR")" "50.5"
+assert_eq "归集后热钱包余额(增加200)" "$(addr_bal "$HOT_ADDR")" "$HOT_EXPECTED"
+assert_eq "归集不改变1002总额" "$(ledger_1002_usdc)" "$L1002_BEFORE"
+REPLAY_SWEEP="$(http POST /custody/sweeps "$SWEEP_BODY")"
+assert_eq "重复归集幂等标记" "$(echo "$REPLAY_SWEEP" | jget idempotent)" "True"
+assert_eq "重复归集不重复划转" "$(addr_bal "$DEP_ADDR")" "50.5"
+
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/custody/sweeps" \
+  -H 'Content-Type: application/json' \
+  -d "{\"assetId\":8,\"chainId\":\"ETHEREUM\",\"fromAddress\":\"$DEP_ADDR\",\"toAddress\":\"$HOT_ADDR\",\"amount\":\"999\",\"txHash\":\"0xover$RUN\"}")"
+assert_eq "超地址余额归集被拒绝(HTTP)" "$CODE" "400"
+assert_eq "超余额错误码" "$(cat "$TMP_BODY" | jget code)" "SWEEP_EXCEEDED"
+rm -f "$TMP_BODY"
 
 echo "== 3. 冻结 200 -> 部分扣款 95 -> 释放 105 =="
 HOLD="$(http POST /funds/holds "{\"accountId\":$ACC_A,\"assetId\":1,\"businessType\":\"VERIFY_HOLD\",\"businessNo\":\"VH-$RUN\",\"amount\":\"200\",\"idempotencyKey\":\"VERIFY-HOLD-$RUN\"}")"

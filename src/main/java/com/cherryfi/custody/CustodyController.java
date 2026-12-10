@@ -90,4 +90,23 @@ public class CustodyController {
     public List<Map<String, Object>> withdrawals(@RequestParam long accountId) {
         return custodyService.withdrawals(accountId);
     }
+
+    @PostMapping("/sweeps")
+    public Map<String, Object> sweep(@RequestBody Map<String, Object> body) {
+        return custodyService.sweep(
+                Req.lng(body, "assetId"),
+                Req.str(body, "chainId"),
+                Req.str(body, "fromAddress"),
+                Req.str(body, "toAddress"),
+                Req.dec(body, "amount"),
+                Req.str(body, "txHash"),
+                Req.lngOrNull(body, "blockNumber"));
+    }
+
+    @GetMapping("/addresses/{address}/balance")
+    public Map<String, Object> addressBalance(@PathVariable String address,
+                                              @RequestParam long assetId,
+                                              @RequestParam String chainId) {
+        return custodyService.addressBalance(assetId, chainId, address);
+    }
 }

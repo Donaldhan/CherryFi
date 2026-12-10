@@ -117,6 +117,10 @@ SELECT 'chain_withdrawal_amount_bounds' AS check_name, COUNT(*) AS violations
 FROM withdrawal_order
 WHERE amount <= 0 OR fee_amount < 0;
 
+SELECT 'blockchain_tx_amount_bounds' AS check_name, COUNT(*) AS violations
+FROM blockchain_transaction
+WHERE amount <= 0 OR fee_amount < 0;
+
 SELECT 'chain_withdrawal_lifecycle' AS check_name, COUNT(*) AS violations
 FROM withdrawal_order
 WHERE (status IN ('FROZEN', 'BROADCASTED', 'CONFIRMED') AND hold_no IS NULL)
