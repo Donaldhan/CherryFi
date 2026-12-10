@@ -310,7 +310,7 @@ WHERE q.status = 'PAID'
       WHERE t.business_type = 'QR_PAYMENT' AND t.business_no = q.qr_no
   );
 
--- 扫码支付：2002 商户待结算贷方净额必须等于订单金额
+-- 扫码支付：2002 商户待结算 + 4003 手续费收入贷方合计必须等于订单金额
 SELECT 'qr_payment_amount_mismatch' AS check_name, COUNT(*) AS violations
 FROM qr_payment_order q
 WHERE q.status = 'PAID'
@@ -320,8 +320,21 @@ WHERE q.status = 'PAID'
       JOIN ledger_account la ON la.id = e.ledger_account_id
       WHERE e.business_type = 'QR_PAYMENT'
         AND e.business_no = q.qr_no
-        AND la.subject_id = 2002
+        AND la.subject_id IN (2002, 4003)
   ), 0) <> q.amount;
+
+-- 扫码支付：4003 手续费收入贷方净额必须等于订单 fee_amount
+SELECT 'qr_payment_fee_mismatch' AS check_name, COUNT(*) AS violations
+FROM qr_payment_order q
+WHERE q.status = 'PAID'
+  AND COALESCE((
+      SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END)
+      FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'QR_PAYMENT'
+        AND e.business_no = q.qr_no
+        AND la.subject_id = 4003
+  ), 0) <> q.fee_amount;
 
 -- 扫码支付：分录币种/网络必须与订单资产一致
 SELECT 'qr_payment_currency' AS check_name, COUNT(*) AS violations
@@ -332,6 +345,24 @@ WHERE q.status = 'PAID'
       JOIN ledger_account la ON la.id = e.ledger_account_id
       WHERE e.business_type = 'QR_PAYMENT'
         AND e.business_no = q.qr_no
-        AND la.subject_id = 2002
+        AND la.subject_id IN (2002, 4003)
         AND (e.currency <> q.currency OR e.network <> q.network)
   );
+
+-- 扫码支付：商户独立 2002 明细账户贷方净额必须等于该商户 PAID 订单净额合计
+SELECT 'qr_merchant_payable' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT q.merchant_id, q.currency, q.network, SUM(q.net_amount) AS paid
+    FROM qr_payment_order q
+    WHERE q.status = 'PAID'
+    GROUP BY q.merchant_id, q.currency, q.network
+) q
+WHERE q.paid <> COALESCE((
+    SELECT SUM(lb.credit_total - lb.debit_total)
+    FROM ledger_account la
+    JOIN ledger_account_balance lb ON lb.ledger_account_id = la.id
+      AND lb.currency = la.currency AND lb.network = la.network
+    WHERE la.owner_type = 'MERCHANT' AND la.subject_id = 2002
+      AND la.owner_id = CAST(q.merchant_id AS CHAR)
+      AND la.currency = q.currency AND la.network = q.network
+), 0);

@@ -274,19 +274,24 @@ Gas 与归集资产通常是不同币种（USDC-ERC20 归集消耗 ETH），因�
 
 | 表 | 说明 |
 | --- | --- |
-| `qr_payment_order` | 收款码/支付单，状态 `CREATED → PAID`（`EXPIRED` 预留）；`idempotency_key` 唯一约束用于创建幂等，`ledger_transaction_no` 回填账务交易 |
+| `qr_payment_order` | 收款码/支付单，状态 `CREATED → PAID`（`EXPIRED` 预留）；`idempotency_key` 唯一约束用于创建幂等，`ledger_transaction_no` 回填账务交易；`fee_rate` / `fee_amount` / `net_amount` 记录商户收款费率与净入账 |
 
 支付流程：
 
 ```text
-POST /payments/qr/orders            创建收款码（校验资产为 USDT/USDC 稳定币）
+POST /payments/qr/orders            创建收款码（校验资产为 USDT/USDC 稳定币，记录 feeRate）
 POST /payments/qr/orders/{qrNo}/pay 扫码支付（payerAccountId 扣减可用余额）
   1. 订单条件更新 CREATED → PAID（同一收款码只会成功扣款一次）
-  2. Funds.debit：借 2001 用户可用资金负债 / 贷 2002 商户待结算负债
+  2. Funds.merchantCollect：
+       借 2001 用户可用资金负债(amount)
+       贷 2002 商户待结算负债(net = amount - fee)
+       贷 4003 商户收款手续费收入(fee)
   3. 回填 ledger_transaction_no 与 paid_at
 ```
 
-扫码支付属于**平台内负债转移**：稳定币先通过链上充值进入用户可用余额，扫码时只在 `2001 → 2002` 之间重分类，不产生链上交易，也不改变 `1002 链上钱包资产`，因此不进入 `CHAIN` 对账口径。已支付订单重复调用返回原结果（`idempotent=true`），不重复扣款；余额不足时事务整体回滚，订单仍为 `CREATED`。
+商户待结算按商户独立开立 2002 明细账户（`owner_type = MERCHANT`，账户号 `LA-MERCHANT-2002-{merchantId}-...`），与卡清算共用的平台 `2002` 隔离，因此可按商户核对应结未结。
+
+扫码支付属于**平台内负债转移**：稳定币先通过链上充值进入用户可用余额，扫码时只在 `2001 → 2002 + 4003` 之间重分类，不产生链上交易，也不改变 `1002 链上钱包资产`，因此不进入 `CHAIN` 对账口径。已支付订单重复调用返回原结果（`idempotent=true`），不重复扣款；余额不足时事务整体回滚，订单仍为 `CREATED`。
 
 ---
 
@@ -346,7 +351,7 @@ WHERE account_id = ? AND asset_id = ?
 
 ### 4.5 对账
 
-`ReconciliationService` 支持 8 类检查，`ALL` 表示全部执行；未知类型直接返回 `TASK_TYPE_UNSUPPORTED`：
+`ReconciliationService` 支持 9 类检查，`ALL` 表示全部执行；未知类型直接返回 `TASK_TYPE_UNSUPPORTED`：
 
 | 类型 | 检查内容 |
 | --- | --- |
@@ -358,6 +363,7 @@ WHERE account_id = ? AND asset_id = ?
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
 | `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
 | `TRIAL_BALANCE` | 试算平衡：按法律实体 + 币种 + 网络，借方发生额合计必须等于贷方发生额合计 |
+| `MERCHANT_PAYABLE` | 商户待结算勾稽：`qr_payment_order` 按商户 + 币种 + 网络汇总 `PAID` 净额，应与该商户 2002 明细账户的贷方净额一致 |
 
 `CHAIN` 口径：平台地址流入按金额；提币流出按 `本金 + 实际链上 Gas` 计，用户手续费不进入链上流出（它只是平台收入）；归集本金发生在两个平台地址之间，净影响为 0；提币/归集 Gas 按 `gas_asset_id` 对应币种从平台地址流出中扣减，与 `借 5002 / 贷 1002` 的费用分录对应。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。若同币种存在真实网络费，仍记在 `blockchain_transaction.fee_amount` 并计入流出。
 
@@ -376,7 +382,9 @@ WHERE account_id = ? AND asset_id = ?
 - 提币只有在 `BROADCASTED` 且已写入 `tx_hash` 后才能确认；确认/失败与余额、分录、链上交易、外部流水同一事务提交。
 - 归集只写链上交易，不触碰 Funds/Ledger 的余额与用户负债；金额不得超过转出地址余额，幂等键为 `(chain_id, tx_hash, 0)`。
 - 提币与归集的 Gas 均由平台自付，按 Gas 资产跨币种记账：借 `5002` / 贷 `1002`；Gas 与主交易在同一事务内落库，重复请求不会重复计提费用。
-- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、提币手续费必须有 `4002` 收入分录、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产/费用分录完整性；手续费与 Gas 的**分录金额必须等于单据金额**、**分录币种/网络必须与资产定义一致**。
+- 链上逻辑不区分具体稳定币：`USDT-ERC20`（asset 6）与 `USDC-ERC20`（asset 8）走同一套充值/提币/归集与校验，`CHAIN` 对账按 `currency + network` 分别勾稽。
+- 扫码支付只在平台内负债科目之间转移：`2001 → 2002（净额）+ 4003（手续费）`，商户待结算使用独立 `2002` 明细账户；不写 `1002`、不写 `external_transaction`，`CHAIN` 对账不受影响。
+- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、提币手续费必须有 `4002` 收入分录、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产/费用分录完整性、扫码支付净额/手续费/币种与商户待结算一致性；手续费与 Gas 的**分录金额必须等于单据金额**、**分录币种/网络必须与资产定义一致**。
 
 ### 4.7 账户间划转的并发与安全
 
@@ -474,12 +482,12 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
 - 归集 Gas（跨币种）：ETH 余额扣减、`借 5002 / 贷 1002` 费用分录、本金不改变 `1002` USDC 总额、重复归集不重复扣 Gas、缺失 `gasAssetId` 被拒绝；
 - USDT（ERC20）链上充值、提币（手续费 USDT + Gas ETH）、归集（含跨币种 Gas）：口径与 USDC 一致，`1002 USDT` 独立勾稽；
-- USDT 扫码支付：USDT/USDC 收款码创建、支付后 `2001 → 2002`、重复支付幂等、余额不足整体回滚、法币扫码被拒绝；
+- USDT 扫码支付：USDT/USDC 收款码创建、支付后 `2001 → 2002 + 4003`、商户独立 2002 账户净额、按费率确认手续费收入、重复支付幂等、余额不足整体回滚、法币扫码被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
-- 全量对账执行 8 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` 差异均为 0，未知对账类型被拒绝；
+- 全量对账执行 9 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` / `MERCHANT_PAYABLE` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 35 项不变量全部为 0（含手续费/Gas/扫码支付的分录金额与币种绑定校验）。
+- SQL 层 37 项不变量全部为 0（含手续费/Gas/扫码支付的分录金额与币种绑定校验）。
 
 链上充值示例：
 
@@ -531,6 +539,21 @@ curl -sS -X POST http://localhost:8080/api/v1/custody/sweeps \
 curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREUM/balance?assetId=8&chainId=ETHEREUM"
 ```
 
+稳定币扫码支付示例：
+
+```bash
+# 1. 创建收款码：USDT（assetId=6）30 元，商户费率 0.6%
+curl -sS -X POST http://localhost:8080/api/v1/payments/qr/orders \
+  -H 'Content-Type: application/json' \
+  -d '{"merchantId":9001,"merchantName":"Demo Shop","assetId":6,"amount":"30",
+       "feeRate":"0.006","idempotencyKey":"qr-001"}'
+# 2. 用户扫码支付
+curl -sS -X POST http://localhost:8080/api/v1/payments/qr/orders/{qrNo}/pay \
+  -H 'Content-Type: application/json' -d '{"payerAccountId":1}'
+```
+
+支付后的账务：`借 2001 用户可用 30 / 贷 2002 商户待结算 29.82 / 贷 4003 商户收款手续费收入 0.18`。
+
 ---
 
 ## 7. 初始数据
@@ -539,7 +562,7 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 
 - 3 个法律实体：`US_ENTITY`、`EU_ENTITY`、`UK_ENTITY`。
 - 9 个资产：USD、EUR、GBP、BTC、ETH、USDT-ERC20、USDT-TRC20、USDC-ERC20、SOL。
-- 13 个会计科目（资产、负债、收入、费用）。
+- 14 个会计科目（资产、负债、收入、费用，含 `4002` 提币手续费收入与 `4003` 商户收款手续费收入）。
 - 5 个 Treasury 资金账户、8 个支付渠道、1 个 USD 虚拟卡产品。
 - 演示用户 `1001/1002/1003` 与企业 `2001`。
 

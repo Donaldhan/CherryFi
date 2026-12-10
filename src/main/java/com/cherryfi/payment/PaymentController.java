@@ -28,11 +28,15 @@ public class PaymentController {
     @PostMapping("/qr/orders")
     public Map<String, Object> createQrOrder(@RequestBody Map<String, Object> body) {
         Long merchantId = body.get("merchantId") == null ? null : Req.lng(body, "merchantId");
+        Object rate = body.get("feeRate");
+        java.math.BigDecimal feeRate = rate == null || String.valueOf(rate).isBlank()
+                ? java.math.BigDecimal.ZERO : new java.math.BigDecimal(String.valueOf(rate));
         return qrPaymentService.createOrder(
                 merchantId,
                 Req.str(body, "merchantName"),
                 Req.lng(body, "assetId"),
                 Req.dec(body, "amount"),
+                feeRate,
                 Req.strOr(body, "legalEntity", "US_ENTITY"),
                 Req.str(body, "idempotencyKey"));
     }

@@ -80,6 +80,20 @@ print(format(total.normalize(), "f"))
 dec_sub() {
   python3 -c 'import sys, decimal; print(format((decimal.Decimal(sys.argv[1]) - decimal.Decimal(sys.argv[2])).normalize(), "f"))' "$1" "$2"
 }
+merchant_net() {
+  http GET "/ledger/balances?accountNoPrefix=LA-MERCHANT-2002-$1-" | python3 -c '
+import sys, json, decimal
+rows = json.load(sys.stdin, parse_float=decimal.Decimal)
+total = decimal.Decimal(0)
+for r in rows:
+    if r["currency"] != sys.argv[1]:
+        continue
+    debit = decimal.Decimal(str(r["debit_total"]))
+    credit = decimal.Decimal(str(r["credit_total"]))
+    total += debit - credit if r["normal_side"] == "DEBIT" else credit - debit
+print(format(total.normalize(), "f"))
+' "$2"
+}
 
 echo "== 0. 健康检查 =="
 HEALTH="$(curl -sS -m 5 "${BASE%/api/v1}/actuator/health" || true)"
@@ -390,19 +404,32 @@ assert_eq "未开通资产错误码" "$(cat "$TMP_BODY" | jget code)" "ASSET_NOT
 rm -f "$TMP_BODY"
 
 echo "== 8c. USDT 扫码支付（平台内余额，支持 USDT/USDC）=="
-MER_2002_BEFORE_QR="$(ledger_net 2002 USDT)"
+MER_2002_BEFORE_QR="$(merchant_net 9001 USDT)"
 QR_ORDER="$(http POST /payments/qr/orders "{\"merchantId\":9001,\"merchantName\":\"Demo Shop\",\"assetId\":6,\"amount\":\"30\",\"legalEntity\":\"US_ENTITY\",\"idempotencyKey\":\"VERIFY-QR-$RUN\"}")"
 QR_NO="$(echo "$QR_ORDER" | jget qr_no)"
 assert_eq "扫码支付单状态" "$(echo "$QR_ORDER" | jget status)" "CREATED"
 assert_eq "扫码支付单币种" "$(echo "$QR_ORDER" | jget currency)" "USDT"
+assert_eq "扫码支付单二维码内容已生成" "$(echo "$QR_ORDER" | python3 -c 'import sys,json; print("YES" if json.load(sys.stdin).get("qrContent") else "NO")')" "YES"
 QR_PAY="$(http POST "/payments/qr/orders/$QR_NO/pay" "{\"payerAccountId\":$ACC_E}")"
 assert_eq "扫码支付后订单状态" "$(echo "$QR_PAY" | jget status)" "PAID"
 assert_eq "扫码支付后用户 USDT 可用" "$(bal "$ACC_E" 6 available_balance)" "249.95"
-assert_eq "扫码支付后 2002 USDT 增加" "$(dec_sub "$(ledger_net 2002 USDT)" "$MER_2002_BEFORE_QR")" "30"
+assert_eq "扫码支付后商户 2002 USDT 增加" "$(dec_sub "$(merchant_net 9001 USDT)" "$MER_2002_BEFORE_QR")" "30"
 assert_eq "扫码支付账务交易已生成" "$(echo "$QR_PAY" | python3 -c 'import sys,json; print("YES" if json.load(sys.stdin).get("ledger_transaction_no") else "NO")')" "YES"
 QR_REPLAY="$(http POST "/payments/qr/orders/$QR_NO/pay" "{\"payerAccountId\":$ACC_E}")"
 assert_eq "重复扫码支付幂等标记" "$(echo "$QR_REPLAY" | jget idempotent)" "True"
 assert_eq "重复扫码支付不重复扣款" "$(bal "$ACC_E" 6 available_balance)" "249.95"
+
+# 带手续费：金额 10、费率 1%，商户净入账 9.9、平台确认 0.1 收入
+MER_2002_BEFORE_FEE="$(merchant_net 9005 USDT)"
+REV_4003_BEFORE="$(ledger_net 4003 USDT)"
+QR_FEE="$(http POST /payments/qr/orders "{\"merchantId\":9005,\"merchantName\":\"Fee Shop\",\"assetId\":6,\"amount\":\"10\",\"feeRate\":\"0.01\",\"legalEntity\":\"US_ENTITY\",\"idempotencyKey\":\"VERIFY-QR-FEE-$RUN\"}")"
+QR_FEE_NO="$(echo "$QR_FEE" | jget qr_no)"
+assert_eq "扫码手续费金额" "$(dec_sub "$(echo "$QR_FEE" | jget fee_amount)" "0")" "0.1"
+assert_eq "扫码商户净入账金额" "$(dec_sub "$(echo "$QR_FEE" | jget net_amount)" "0")" "9.9"
+http POST "/payments/qr/orders/$QR_FEE_NO/pay" "{\"payerAccountId\":$ACC_E}" >/dev/null
+assert_eq "带手续费扫码后用户 USDT 可用" "$(bal "$ACC_E" 6 available_balance)" "239.95"
+assert_eq "带手续费扫码后商户 2002 增加净额" "$(dec_sub "$(merchant_net 9005 USDT)" "$MER_2002_BEFORE_FEE")" "9.9"
+assert_eq "带手续费扫码后 4003 收入增加" "$(dec_sub "$(ledger_net 4003 USDT)" "$REV_4003_BEFORE")" "0.1"
 
 USDC_QR="$(http POST /payments/qr/orders "{\"merchantId\":9002,\"merchantName\":\"Demo Shop 2\",\"assetId\":8,\"amount\":\"5\",\"legalEntity\":\"US_ENTITY\",\"idempotencyKey\":\"VERIFY-QR-USDC-$RUN\"}")"
 assert_eq "USDC 收款码创建成功" "$(echo "$USDC_QR" | jget status)" "CREATED"
@@ -427,8 +454,8 @@ TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"ALL\",\"legalEntityId\"
 TASK_NO="$(echo "$TASK" | jget task_no)"
 RESULT="$(http POST "/reconciliation/tasks/$TASK_NO/run")"
 assert_eq "对账差异数" "$(echo "$RESULT" | jget difference_count)" "0"
-assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "8"
-assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "8"
+assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "9"
+assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "9"
 
 CHAIN_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"CHAIN\",\"legalEntityId\":1}")"
 CHAIN_TASK_NO="$(echo "$CHAIN_TASK" | jget task_no)"
@@ -441,6 +468,10 @@ assert_eq "总账明细账差异数" "$(http POST "/reconciliation/tasks/$GL_TAS
 TRIAL_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"TRIAL_BALANCE\",\"legalEntityId\":1}")"
 TRIAL_TASK_NO="$(echo "$TRIAL_TASK" | jget task_no)"
 assert_eq "试算平衡差异数" "$(http POST "/reconciliation/tasks/$TRIAL_TASK_NO/run" | jget difference_count)" "0"
+
+MER_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"MERCHANT_PAYABLE\",\"legalEntityId\":1}")"
+MER_TASK_NO="$(echo "$MER_TASK" | jget task_no)"
+assert_eq "商户待结算对账差异数" "$(http POST "/reconciliation/tasks/$MER_TASK_NO/run" | jget difference_count)" "0"
 
 TMP_BODY="$(mktemp)"
 CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/reconciliation/tasks" \

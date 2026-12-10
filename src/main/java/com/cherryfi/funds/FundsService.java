@@ -289,6 +289,67 @@ public class FundsService {
     }
 
     /**
+     * 商户扫码收款：扣减付款账户可用余额，确认商户待结算负债，并按费率确认平台收入。
+     *
+     * <p>账务为 {@code 借 2001 用户可用负债(amount) / 贷 2002 商户待结算(净额) /
+     * 贷 4003 商户收款手续费收入(fee)}。商户待结算按商户独立开立 2002 明细账户，
+     * 避免与卡清算共用的平台 2002 科目混账，便于按商户核对应结未结。</p>
+     */
+    @Transactional
+    public Map<String, Object> merchantCollect(long payerAccountId, long assetId, long merchantId,
+                                               BigDecimal amount, BigDecimal feeAmount, String businessType,
+                                               String businessNo, String idempotencyKey) {
+        BigDecimal fee = feeAmount == null ? BigDecimal.ZERO : feeAmount;
+        if (amount == null || amount.signum() <= 0) {
+            throw new BizException("LEDGER_INVALID", "收款金额必须大于零");
+        }
+        if (fee.signum() < 0 || fee.compareTo(amount) >= 0) {
+            throw new BizException("LEDGER_INVALID", "收款手续费不能为负且必须小于收款金额");
+        }
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        accountService.requireActiveAccount(payerAccountId);
+        accountService.requireAssetOpen(payerAccountId, assetId);
+        String opNo = createOperation(idempotencyKey, businessType, businessNo, "DEBIT",
+                payerAccountId, assetId, amount);
+        int rows = jdbc.update("UPDATE account_balance SET total_balance = total_balance - ?, "
+                        + "available_balance = available_balance - ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND available_balance >= ?",
+                amount, amount, payerAccountId, assetId, amount);
+        if (rows == 0) {
+            throw new BizException("INSUFFICIENT_FUNDS", "可用余额不足，无法完成扫码支付");
+        }
+        AssetInfo asset = asset(assetId);
+        String entity = accountService.legalEntityCodeOfAccount(payerAccountId);
+        ensureUserAccounts(payerAccountId, assetId, entity, asset);
+        List<EntryLine> entries = new java.util.ArrayList<>();
+        entries.add(new EntryLine(userAvailable(payerAccountId, assetId), asset.code, asset.network, "DEBIT",
+                amount, "用户可用资金负债"));
+        entries.add(new EntryLine(merchantPayable(merchantId, entity, asset), asset.code, asset.network, "CREDIT",
+                amount.subtract(fee), "商户待结算负债"));
+        if (fee.signum() > 0) {
+            entries.add(new EntryLine(ensurePlatform("4003", entity, asset), asset.code, asset.network,
+                    "CREDIT", fee, "商户收款手续费收入"));
+        }
+        ledgerService.post(new PostCommand(businessType, businessNo, "POST", idempotencyKey + "-LEDGER",
+                "QR_PAYMENT", entity, asset.code, "扫码支付 " + amount + " " + asset.code, null, entries));
+        completeOperation(opNo);
+        return operationResult(opNo);
+    }
+
+    /**
+     * 商户待结算账户号：按商户维度独立开立 2002 明细账户。
+     */
+    private String merchantPayable(long merchantId, String entity, AssetInfo asset) {
+        String accountNo = "LA-MERCHANT-2002-" + merchantId + "-" + entity + "-" + asset.code
+                + (asset.network() == null || asset.network().isBlank() ? "" : "-" + asset.network());
+        return ledgerService.ensureAccount(accountNo, "MERCHANT", String.valueOf(merchantId), "2002",
+                entity, asset.code, asset.network, "MERCHANT_PAYABLE");
+    }
+
+    /**
      * 内部转账：两个账户必须同一法律实体、同一资产，按固定顺序更新以降低死锁概率。
      */
     @Transactional

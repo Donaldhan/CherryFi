@@ -15,8 +15,8 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 对账服务：从多个独立数据维度发现差异，但不对历史分录做直接修改。
  *
- * <p>支持 8 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
- * 外部流水未匹配、链上地址余额勾稽、总账-明细账勾稽、试算平衡。</p>
+ * <p>支持 9 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
+ * 外部流水未匹配、链上地址余额勾稽、总账-明细账勾稽、试算平衡、商户待结算勾稽。</p>
  * <p>任务统计：{@code total_count} 为执行的检查项数，{@code matched_count} 为无差异的检查项数，
  * {@code difference_count} 为差异条数。</p>
  */
@@ -25,7 +25,7 @@ public class ReconciliationService {
 
     private static final Set<String> TASK_TYPES = Set.of(
             "LEDGER_BALANCE", "TX_ENTRY", "ACCOUNT_LEDGER", "BUSINESS_LEDGER", "BANK", "CHAIN",
-            "GL_DETAIL", "TRIAL_BALANCE", "ALL");
+            "GL_DETAIL", "TRIAL_BALANCE", "MERCHANT_PAYABLE", "ALL");
 
     private final JdbcTemplate jdbc;
 
@@ -126,6 +126,14 @@ public class ReconciliationService {
         if (all || "TRIAL_BALANCE".equals(type)) {
             before = diffs.size();
             checkTrialBalance(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
+        }
+        if (all || "MERCHANT_PAYABLE".equals(type)) {
+            before = diffs.size();
+            checkMerchantPayable(diffs);
             checks++;
             if (diffs.size() == before) {
                 matchedChecks++;
@@ -424,13 +432,29 @@ public class ReconciliationService {
                         + "COALESCE((SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount "
                         + "  ELSE -e.amount END) FROM ledger_entry e JOIN ledger_account la "
                         + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'QR_PAYMENT' "
-                        + "  AND e.business_no = q.qr_no AND la.subject_id = 2002), 0) AS merchant_amount "
+                        + "  AND e.business_no = q.qr_no AND la.subject_id IN (2002, 4003)), 0) AS credited "
                         + "FROM qr_payment_order q WHERE q.status = 'PAID'");
         for (Map<String, Object> row : qrAmountRows) {
             BigDecimal expected = dec(row.get("amount"));
-            BigDecimal actual = dec(row.get("merchant_amount"));
+            BigDecimal actual = dec(row.get("credited"));
             if (expected.compareTo(actual) != 0) {
                 diffs.add(new Diff("QR_PAYMENT_AMOUNT_MISMATCH", "ERROR",
+                        String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
+                        expected, actual));
+            }
+        }
+        List<Map<String, Object>> qrFeeRows = jdbc.queryForList(
+                "SELECT q.qr_no, q.currency, q.fee_amount, "
+                        + "COALESCE((SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount "
+                        + "  ELSE -e.amount END) FROM ledger_entry e JOIN ledger_account la "
+                        + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'QR_PAYMENT' "
+                        + "  AND e.business_no = q.qr_no AND la.subject_id = 4003), 0) AS fee_credited "
+                        + "FROM qr_payment_order q WHERE q.status = 'PAID'");
+        for (Map<String, Object> row : qrFeeRows) {
+            BigDecimal expected = dec(row.get("fee_amount"));
+            BigDecimal actual = dec(row.get("fee_credited"));
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("QR_PAYMENT_FEE_MISMATCH", "ERROR",
                         String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
                         expected, actual));
             }
@@ -438,7 +462,7 @@ public class ReconciliationService {
         List<Map<String, Object>> qrCurrencyRows = jdbc.queryForList(
                 "SELECT DISTINCT q.qr_no, q.currency, q.amount FROM qr_payment_order q "
                         + "JOIN ledger_entry e ON e.business_type = 'QR_PAYMENT' AND e.business_no = q.qr_no "
-                        + "JOIN ledger_account la ON la.id = e.ledger_account_id AND la.subject_id = 2002 "
+                        + "JOIN ledger_account la ON la.id = e.ledger_account_id AND la.subject_id IN (2002, 4003) "
                         + "WHERE q.status = 'PAID' "
                         + "  AND (e.currency <> q.currency OR e.network <> q.network)");
         for (Map<String, Object> row : qrCurrencyRows) {
@@ -446,6 +470,55 @@ public class ReconciliationService {
                     String.valueOf(row.get("qr_no")), String.valueOf(row.get("currency")),
                     null, dec(row.get("amount"))));
         }
+    }
+
+    /**
+     * 商户待结算勾稽：扫码支付成功的订单金额应等于商户 2002 明细账户的贷方净额。
+     *
+     * <p>商户待结算使用独立 2002 明细账户（owner_type = MERCHANT），与卡清算共用的
+     * 平台 2002 隔离，因此可以按商户精确核对应结未结。</p>
+     */
+    private void checkMerchantPayable(List<Diff> diffs) {
+        Map<String, BigDecimal> ledger = new LinkedHashMap<>();
+        List<Map<String, Object>> ledgerRows = jdbc.queryForList(
+                "SELECT la.owner_id AS merchant_id, la.currency, la.network, "
+                        + "SUM(lb.credit_total - lb.debit_total) AS net "
+                        + "FROM ledger_account la JOIN ledger_account_balance lb ON lb.ledger_account_id = la.id "
+                        + "  AND lb.currency = la.currency AND lb.network = la.network "
+                        + "WHERE la.owner_type = 'MERCHANT' AND la.subject_id = 2002 "
+                        + "GROUP BY la.owner_id, la.currency, la.network");
+        for (Map<String, Object> row : ledgerRows) {
+            ledger.put(merchantKey(row.get("merchant_id"), row.get("currency"), row.get("network")),
+                    dec(row.get("net")));
+        }
+        List<Map<String, Object>> paidRows = jdbc.queryForList(
+                "SELECT merchant_id, currency, network, SUM(net_amount) AS paid FROM qr_payment_order "
+                        + "WHERE status = 'PAID' GROUP BY merchant_id, currency, network");
+        Set<String> keys = new java.util.LinkedHashSet<>(ledger.keySet());
+        for (Map<String, Object> row : paidRows) {
+            String key = merchantKey(row.get("merchant_id"), row.get("currency"), row.get("network"));
+            keys.add(key);
+            BigDecimal expected = dec(row.get("paid"));
+            BigDecimal actual = ledger.getOrDefault(key, BigDecimal.ZERO);
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("MERCHANT_PAYABLE_MISMATCH", "CRITICAL",
+                        "MERCHANT:" + row.get("merchant_id"), String.valueOf(row.get("currency")),
+                        expected, actual));
+            }
+            ledger.remove(key);
+        }
+        for (Map.Entry<String, BigDecimal> entry : ledger.entrySet()) {
+            if (entry.getValue().signum() == 0) {
+                continue;
+            }
+            String[] parts = entry.getKey().split("\\|", 3);
+            diffs.add(new Diff("MERCHANT_PAYABLE_MISMATCH", "CRITICAL", "MERCHANT:" + parts[0],
+                    parts[1], BigDecimal.ZERO, entry.getValue()));
+        }
+    }
+
+    private String merchantKey(Object merchantId, Object currency, Object network) {
+        return merchantId + "|" + currency + "|" + network;
     }
 
     private void checkUnmatchedExternal(List<Diff> diffs) {
