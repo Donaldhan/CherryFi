@@ -102,6 +102,17 @@ public class AccountService {
         }
     }
 
+    /**
+     * 校验账户已开通指定资产。未开通时禁止入账/出金，避免余额投影与账务分录不一致。
+     */
+    public void requireAssetOpen(long accountId, long assetId) {
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM account_asset "
+                + "WHERE account_id = ? AND asset_id = ? AND status = 'ACTIVE'", Integer.class, accountId, assetId);
+        if (count == null || count == 0) {
+            throw new BizException("ASSET_NOT_OPEN", "账户未开通该资产: account=" + accountId + ", asset=" + assetId);
+        }
+    }
+
     public String legalEntityCode(long legalEntityId) {
         List<String> rows = jdbc.queryForList("SELECT entity_code FROM legal_entity WHERE id = ?",
                 String.class, legalEntityId);

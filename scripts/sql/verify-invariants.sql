@@ -94,3 +94,21 @@ WHERE refunded_amount > payment_amount;
 SELECT 'settlement_negative_amounts' AS check_name, COUNT(*) AS violations
 FROM settlement_order
 WHERE amount <= 0 OR fee_amount < 0;
+
+SELECT 'chain_deposit_amount_bounds' AS check_name, COUNT(*) AS violations
+FROM deposit_order
+WHERE amount <= 0 OR confirmation_count < 0;
+
+SELECT 'chain_deposit_without_ledger' AS check_name, COUNT(*) AS violations
+FROM deposit_order d
+WHERE d.status = 'CREDITED'
+  AND NOT EXISTS (
+      SELECT 1 FROM ledger_transaction t
+      WHERE t.business_type = 'CHAIN_DEPOSIT' AND t.business_no = d.deposit_no
+  );
+
+SELECT 'blockchain_event_without_transaction' AS check_name, COUNT(*) AS violations
+FROM blockchain_event e
+LEFT JOIN blockchain_transaction t
+       ON t.chain_id = e.chain_id AND t.tx_hash = e.tx_hash AND t.event_index = e.event_index
+WHERE t.id IS NULL;

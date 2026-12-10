@@ -185,6 +185,7 @@ public class FundsService {
             return replayOperation(existing);
         }
         accountService.requireActiveAccount(accountId);
+        accountService.requireAssetOpen(accountId, assetId);
         String opNo = createOperation(idempotencyKey, businessType, businessNo, "CREDIT", accountId, assetId, amount);
         jdbc.update("UPDATE account_balance SET total_balance = total_balance + ?, "
                         + "available_balance = available_balance + ?, version = version + 1, updated_at = NOW(3) "

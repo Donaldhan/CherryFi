@@ -48,6 +48,7 @@ public class PaymentService {
             return result;
         }
         Map<String, Object> asset = accountService.asset(assetId);
+        accountService.requireAssetOpen(accountId, assetId);
         String currency = String.valueOf(asset.get("asset_code"));
         String network = String.valueOf(asset.get("network"));
         String paymentType = "CRYPTO".equals(asset.get("asset_type")) ? "CRYPTO_DEPOSIT" : "FIAT_DEPOSIT";
@@ -100,6 +101,7 @@ public class PaymentService {
             return result;
         }
         Map<String, Object> asset = accountService.asset(assetId);
+        accountService.requireAssetOpen(accountId, assetId);
         String currency = String.valueOf(asset.get("asset_code"));
         String network = String.valueOf(asset.get("network"));
         String paymentType = "CRYPTO".equals(asset.get("asset_type")) ? "CRYPTO_WITHDRAWAL" : "FIAT_WITHDRAWAL";

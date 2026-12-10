@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =====================================================================
 # 核心资金链路端到端验证
-# 覆盖：入金 -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放 -> 内部转账
-#       -> 出金成功/失败 -> 卡授权/清算/退款 -> 对账差异
+# 覆盖：法币入金 -> 链上充值 Mock -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放
+#       -> 内部转账 -> 出金成功/失败 -> 卡授权/清算/退款 -> 对账差异
 # 依赖：应用已启动（默认 http://localhost:8080），curl、python3
 # =====================================================================
 set -uo pipefail
@@ -67,6 +67,38 @@ LTX="$(echo "$CONFIRM" | jget ledgerTransactionNo)"
 assert_eq "入金后可用余额" "$(bal "$ACC_A" 1 available_balance)" "1000"
 assert_eq "入金订单状态" "$(echo "$CONFIRM" | jget status)" "SUCCEEDED"
 assert_eq "入金账务交易状态" "$(http GET "/ledger/transactions/$LTX" | jget transaction_status)" "POSTED"
+
+echo "== 2b. 链上充值 Mock（USDC-ERC20）=="
+ACC_C="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1003,\"accountType\":\"FUNDING\",\"legalEntityId\":1,\"assetIds\":[8]}" | jget id)"
+TX_HASH="0xverify${RUN}${ACC_C}"
+CHAIN_BODY="{\"accountId\":$ACC_C,\"assetId\":8,\"amount\":\"250.5\",\"chainId\":\"ETHEREUM\",\"txHash\":\"$TX_HASH\",\"eventIndex\":0,\"blockNumber\":19000000,\"fromAddress\":\"0xfrom0001\"}"
+CHAIN_DEP="$(http POST /custody/deposits/mock "$CHAIN_BODY")"
+CHD_NO="$(echo "$CHAIN_DEP" | jget deposit_no)"
+CHD_LTX="$(echo "$CHAIN_DEP" | jget ledgerTransactionNo)"
+assert_eq "链上充值订单状态" "$(echo "$CHAIN_DEP" | jget status)" "CREDITED"
+assert_eq "链上充值后可用余额" "$(bal "$ACC_C" 8 available_balance)" "250.5"
+assert_eq "链上充值账务交易状态" "$(http GET "/ledger/transactions/$CHD_LTX" | jget transaction_status)" "POSTED"
+DEBIT_SUBJECT="$(http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-1002-" | python3 -c '
+import sys, json, decimal
+rows = json.load(sys.stdin, parse_float=decimal.Decimal)
+hit = [r for r in rows if r["currency"] == "USDC" and r["subject_code"] == "1002"
+       and decimal.Decimal(str(r["debit_total"])) > 0]
+print(hit[0]["subject_code"] if hit else "")
+')"
+assert_eq "链上充值借方科目" "$DEBIT_SUBJECT" "1002"
+
+REPLAY_CHAIN="$(http POST /custody/deposits/mock "$CHAIN_BODY")"
+assert_eq "重复链上事件返回同一充值单" "$(echo "$REPLAY_CHAIN" | jget deposit_no)" "$CHD_NO"
+assert_eq "重复链上事件幂等标记" "$(echo "$REPLAY_CHAIN" | jget idempotent)" "True"
+assert_eq "重复链上事件不重复入账" "$(bal "$ACC_C" 8 available_balance)" "250.5"
+
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/payments/deposits" \
+  -H 'Content-Type: application/json' \
+  -d "{\"userId\":1003,\"accountId\":$ACC_C,\"assetId\":1,\"amount\":\"10\",\"channelCode\":\"ACH_INBOUND\",\"idempotencyKey\":\"VERIFY-NOASSET-$RUN\"}")"
+assert_eq "未开通资产入金被拒绝(HTTP)" "$CODE" "400"
+assert_eq "未开通资产错误码" "$(cat "$TMP_BODY" | jget code)" "ASSET_NOT_OPEN"
+rm -f "$TMP_BODY"
 
 echo "== 3. 冻结 200 -> 部分扣款 95 -> 释放 105 =="
 HOLD="$(http POST /funds/holds "{\"accountId\":$ACC_A,\"assetId\":1,\"businessType\":\"VERIFY_HOLD\",\"businessNo\":\"VH-$RUN\",\"amount\":\"200\",\"idempotencyKey\":\"VERIFY-HOLD-$RUN\"}")"

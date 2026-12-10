@@ -7,8 +7,9 @@
 - Payment Core（入金、出金、回调、退款）
 - Card Issuing（授权、清算、退款、撤销）
 - Treasury & Reconciliation（资金头寸、结算、外部流水、多维对账）
+- Custody（链上充值 Mock：链上事件 → 充值单 → 1002 入账 → 外部流水）
 
-Exchange、Custody、Identity 中的 KYC/KYB 在本期作为**预留表结构与接口**，不实现外部链上、做市商、银行和卡组织的真实对接。
+Exchange、Identity 中的 KYC/KYB 在本期作为**预留表结构与接口**；Custody 的链上监听、签名、归集不连接真实节点，由 `/custody/deposits/mock` 模拟。银行、卡组织、Processor 同样以 Mock 适配器代替。
 
 ---
 
@@ -21,8 +22,7 @@ Client / Admin / Internal Service
 ┌─────────────────────────────────────────────────────────┐
 │                    CherryFi Application                  │
 │  account │ funds │ ledger │ payment │ card │ treasury    │
-│                          │                               │
-│              reconciliation (对账引擎)                    │
+│  custody（链上充值 Mock） │ reconciliation（对账引擎）      │
 └───────────────┬─────────────────────────────────────────┘
                 │ 同一 MySQL 本地事务
                 ▼
@@ -48,6 +48,7 @@ src/main/java/com/cherryfi/
 ├── ledger/            # 科目、账务账户、交易、分录、余额、冲正
 ├── payment/           # 支付订单、渠道尝试、回调、退款
 ├── card/              # 卡产品、卡账户、授权、清算、退款
+├── custody/           # 链上充值 Mock：链上事件、充值单、入账
 ├── treasury/          # 资金账户、结算、外部流水、头寸快照
 └── reconciliation/    # 对账任务、差异识别
 src/main/resources/db/migration/
@@ -78,7 +79,7 @@ scripts/
 | Card Issuing | 卡产品、卡账户、授权、清算、退款、拒付 | `card_*` | 否，通过 Funds |
 | Treasury | 平台实际资金账户、头寸、结算、外部流水 | `treasury_*`、`settlement_order`、`external_*` | 维护平台资金视图 |
 | Reconciliation | 业务、账务、账户、外部多维对账与差异 | `reconciliation_*` | 否，只发现差异 |
-| Custody（预留） | 钱包、地址、链上交易、充提 | `wallet*`、`blockchain_*`、`deposit_order` 等 | 预留 |
+| Custody | 链上事件、充值单、链上充值入账（Mock） | `wallet*`、`blockchain_*`、`deposit_order` | 否，通过 Funds |
 | Exchange（预留） | 报价、兑换、成交、流动性 | `exchange_*`、`liquidity_provider` | 预留 |
 
 **核心边界**：Account ≠ Ledger，Ledger ≠ Treasury，Payment ≠ Clearing，Card ≠ Account。任何业务模块都不得绕过 Funds 直接修改用户余额。
@@ -170,6 +171,30 @@ Ledger 用户总负债 = 可用资金负债 + 冻结资金负债
 - `external_transaction`：标准化外部流水，`(institution_code, external_transaction_id)` 唯一。
 - `reconciliation_task` / `reconciliation_difference`：任务与差异状态机（DETECTED → ANALYZING → RESOLVED）。
 
+### 3.6 链上充值（Custody Mock）
+
+| 表 | 说明 |
+| --- | --- |
+| `wallet` / `wallet_address` | 热/温/冷钱包与充值地址，演示环境不生成真实地址 |
+| `blockchain_transaction` | 链上原始交易，`(chain_id, tx_hash, event_index)` 唯一 |
+| `blockchain_event` | 标准化事件，与上表同键，`event_type` 区分原生/Token 转账 |
+| `deposit_order` | 充值订单，状态 `DETECTED → CONFIRMING → CONFIRMED → CREDITED` |
+| `withdrawal_order` | 链上提现订单（表结构保留，接口未实现） |
+
+一次 Mock 链上充值的处理顺序：
+
+```text
+POST /custody/deposits/mock
+  1. 校验资产为 CRYPTO、chainId 与 asset_master.network 一致、账户已开通该资产
+  2. blockchain_transaction + blockchain_event（确认数=12，CONFIRMED）
+  3. deposit_order（CREDITED）
+  4. Funds.credit：借 1002 链上钱包资产 / 贷 2001 用户可用资金负债
+  5. external_transaction（CHAIN_{chainId}，MATCHED）
+  6. 同一事务提交；重复 tx_hash + event_index 直接返回原充值单
+```
+
+因此链上充值与其他入金共用同一套余额与账务模型，对账可直接覆盖。
+
 ---
 
 ## 4. 关键实现说明
@@ -216,6 +241,7 @@ WHERE account_id = ? AND asset_id = ?
 | 渠道回调 | `(channel_code, event_id)` 唯一 |
 | 卡授权 | `(processor_code, processor_transaction_id)` 唯一 |
 | 卡清算 | `(processor_code, processor_clearing_id)` 唯一 |
+| 链上充值 | `(chain_id, tx_hash, event_index)` 唯一（`blockchain_transaction`、`blockchain_event`、`deposit_order` 三处） |
 | 外部流水 | `(institution_code, external_transaction_id)` 唯一 |
 
 ### 4.4 状态机与恢复
@@ -237,6 +263,14 @@ WHERE account_id = ? AND asset_id = ?
 6. 外部流水未匹配。
 
 差异只记录、不直接修改历史分录；金额调整必须通过新的账务交易完成。
+
+### 4.6 链上充值的一致性
+
+- 链上事件、充值单、余额、分录、外部流水在**同一 MySQL 事务**内写入，任一步失败整体回滚。
+- 幂等以 `(chain_id, tx_hash, event_index)` 为准，而不是以 `deposit_no` 为准，重复回调不会重复入账。
+- 入账借方固定为 `1002 链上钱包资产`，与法币入金的 `1101 支付渠道应收` 区分，便于按科目核对链上资产。
+- 资产网络必须与 `asset_master.network` 一致（如 USDC-ERC20 只能走 `ETHEREUM`），防止跨链错记。
+- SQL 不变量额外校验：`deposit_order.amount > 0`、`CREDITED` 充值单必须有对应 `CHAIN_DEPOSIT` 账务交易、每个链上事件必须有原始交易。
 
 ---
 
@@ -261,6 +295,8 @@ WHERE account_id = ? AND asset_id = ?
 | POST | `/payments/callbacks` | 渠道回调（去重） |
 | POST | `/cards/accounts`、`/cards` | 创建卡账户、卡片 |
 | POST | `/cards/authorizations`、`.../clearing`、`.../refunds`、`.../reversal` | 授权、清算、退款、撤销 |
+| POST | `/custody/deposits/mock` | 模拟已确认的链上充值（链上事件 + 充值单 + 入账） |
+| GET | `/custody/deposits/{depositNo}`、`/custody/deposits?accountId=` | 链上充值单详情、账户充值记录 |
 | GET | `/treasury/accounts`、`/treasury/settlements`、`/treasury/external-transactions` | 资金账户、结算、外部流水 |
 | POST | `/reconciliation/tasks`、`/tasks/{taskNo}/run` | 创建并执行对账 |
 
@@ -310,11 +346,24 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 
 验证内容：
 
-- 入金、冻结、部分扣款、释放、幂等重放、超释放拒绝；
+- 法币入金确认、冻结、部分扣款、释放、幂等重放、超释放拒绝；
+- 链上充值 Mock：`1002` 入账、账务过账、重复链上事件幂等、未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账差异数为 0；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 11 项不变量全部为 0。
+- SQL 层 14 项不变量全部为 0。
+
+链上充值示例：
+
+```bash
+curl -sS -X POST http://localhost:8080/api/v1/custody/deposits/mock \
+  -H 'Content-Type: application/json' \
+  -d '{"accountId":1,"assetId":8,"amount":"100","chainId":"ETHEREUM",
+       "txHash":"0xabc123","eventIndex":0,"blockNumber":19000000,
+       "fromAddress":"0xfrom","toAddress":"0xto"}'
+```
+
+`assetId=8` 为 USDC-ERC20；账户创建时须在 `assetIds` 中包含该资产。
 
 ---
 
@@ -334,15 +383,17 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 
 本期明确不包含：
 
-- 真实银行、卡组织、Processor、区块链、MPC/HSM、KMS 对接（以 Mock 适配器代替）。
+- 真实银行、卡组织、Processor、区块链节点、MPC/HSM、KMS 对接：银行/卡/链均以 Mock 适配器代替，链上充值通过 `/custody/deposits/mock` 模拟已确认事件。
+- 链上地址分配、节点监听、重组回滚、提现签名与归集：`wallet*`、`withdrawal_order` 仅保留表结构。
 - 真实 Kafka 集群（Outbox 表 + 日志发布器，接口保持可替换）。
 - 完整 KYC/KYB/AML/制裁筛查流程。
-- Exchange、Custody 的外部成交、链上监听、签名与归集逻辑。
+- Exchange 的报价、成交、做市商对接。
 
 扩展方向：
 
 1. 将 Outbox 发布器替换为 Kafka Producer，并为消费端加入幂等表。
 2. 按领域拆分数据库时，将 Account/Funds/Ledger 的本地事务改为可恢复的跨服务状态机。
 3. 接入真实渠道 Adapter 与统一错误码映射。
-4. 增加链上 `chain_id + tx_hash + event_index` 幂等监听与确认策略。
-5. 增加账期关账、批量过账、余额影子表重建与差异工单审批。
+4. 以真实的节点监听器替换 `/custody/deposits/mock`：沿用 `chain_id + tx_hash + event_index` 幂等键，补充确认数策略与 REORG 回滚。
+5. 补齐链上提现状态机（`CREATED → FROZEN → SIGNING → BROADCASTED → CONFIRMED`）与签名服务。
+6. 增加账期关账、批量过账、余额影子表重建与差异工单审批。
