@@ -333,7 +333,7 @@ WHERE account_id = ? AND asset_id = ?
 | `LEDGER_BALANCE` | 账务余额快照与分录汇总是否一致（按账户 + 币种 + 网络） |
 | `TX_ENTRY` | `POSTED` 交易是否缺分录、是否存在孤立分录 |
 | `ACCOUNT_LEDGER` | 账户余额与账务用户负债（`2001 + 2003`）是否一致 |
-| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录 |
+| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录；并校验手续费/提币 Gas/归集 Gas 的**分录金额与单据金额一致**、**分录币种与网络同资产定义一致** |
 | `BANK` | 外部流水 `PENDING` 未匹配 |
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
 | `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
@@ -356,7 +356,7 @@ WHERE account_id = ? AND asset_id = ?
 - 提币只有在 `BROADCASTED` 且已写入 `tx_hash` 后才能确认；确认/失败与余额、分录、链上交易、外部流水同一事务提交。
 - 归集只写链上交易，不触碰 Funds/Ledger 的余额与用户负债；金额不得超过转出地址余额，幂等键为 `(chain_id, tx_hash, 0)`。
 - 提币与归集的 Gas 均由平台自付，按 Gas 资产跨币种记账：借 `5002` / 贷 `1002`；Gas 与主交易在同一事务内落库，重复请求不会重复计提费用。
-- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、提币手续费必须有 `4002` 收入分录、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产/费用分录完整性。
+- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、提币手续费必须有 `4002` 收入分录、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产/费用分录完整性；手续费与 Gas 的**分录金额必须等于单据金额**、**分录币种/网络必须与资产定义一致**。
 
 ### 4.7 账户间划转的并发与安全
 
@@ -455,7 +455,7 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账执行 8 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 25 项不变量全部为 0。
+- SQL 层 31 项不变量全部为 0（含手续费/Gas 分录金额与币种绑定校验）。
 
 链上充值示例：
 

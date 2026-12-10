@@ -286,6 +286,36 @@ public class ReconciliationService {
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("fee_amount"))));
         }
+        List<Map<String, Object>> feeAmountRows = jdbc.queryForList(
+                "SELECT w.withdrawal_no, am.asset_code, w.fee_amount, "
+                        + "COALESCE((SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount "
+                        + "  ELSE -e.amount END) FROM ledger_entry e JOIN ledger_account la "
+                        + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'CHAIN_WITHDRAWAL' "
+                        + "  AND e.business_no = w.withdrawal_no AND la.subject_id = 4002), 0) AS revenue_amount "
+                        + "FROM withdrawal_order w JOIN asset_master am ON am.id = w.asset_id "
+                        + "WHERE w.status = 'CONFIRMED' AND w.fee_amount > 0");
+        for (Map<String, Object> row : feeAmountRows) {
+            BigDecimal expected = dec(row.get("fee_amount"));
+            BigDecimal actual = dec(row.get("revenue_amount"));
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("WITHDRAWAL_FEE_AMOUNT_MISMATCH", "ERROR",
+                        String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                        expected, actual));
+            }
+        }
+        List<Map<String, Object>> feeCurrencyRows = jdbc.queryForList(
+                "SELECT DISTINCT w.withdrawal_no, am.asset_code, w.fee_amount "
+                        + "FROM withdrawal_order w JOIN asset_master am ON am.id = w.asset_id "
+                        + "JOIN ledger_entry e ON e.business_type = 'CHAIN_WITHDRAWAL' "
+                        + "  AND e.business_no = w.withdrawal_no "
+                        + "JOIN ledger_account la ON la.id = e.ledger_account_id AND la.subject_id = 4002 "
+                        + "WHERE w.status = 'CONFIRMED' AND w.fee_amount > 0 "
+                        + "  AND (e.currency <> am.asset_code OR e.network <> am.network)");
+        for (Map<String, Object> row : feeCurrencyRows) {
+            diffs.add(new Diff("WITHDRAWAL_FEE_CURRENCY_MISMATCH", "ERROR",
+                    String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                    null, dec(row.get("fee_amount"))));
+        }
         List<Map<String, Object>> withdrawalGasRows = jdbc.queryForList(
                 "SELECT w.withdrawal_no, am.asset_code, w.gas_fee_amount FROM withdrawal_order w "
                         + "JOIN asset_master am ON am.id = w.gas_asset_id "
@@ -295,6 +325,36 @@ public class ReconciliationService {
                         + "    AND lt.business_no = w.withdrawal_no)");
         for (Map<String, Object> row : withdrawalGasRows) {
             diffs.add(new Diff("WITHDRAWAL_GAS_WITHOUT_LEDGER", "ERROR",
+                    String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                    null, dec(row.get("gas_fee_amount"))));
+        }
+        List<Map<String, Object>> withdrawalGasAmountRows = jdbc.queryForList(
+                "SELECT w.withdrawal_no, gam.asset_code, w.gas_fee_amount, "
+                        + "COALESCE((SELECT SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount "
+                        + "  ELSE -e.amount END) FROM ledger_entry e JOIN ledger_account la "
+                        + "  ON la.id = e.ledger_account_id WHERE e.business_type = 'CHAIN_WITHDRAWAL_GAS' "
+                        + "  AND e.business_no = w.withdrawal_no AND la.subject_id = 5002), 0) AS expense_amount "
+                        + "FROM withdrawal_order w JOIN asset_master gam ON gam.id = w.gas_asset_id "
+                        + "WHERE w.status = 'CONFIRMED' AND w.gas_fee_amount > 0");
+        for (Map<String, Object> row : withdrawalGasAmountRows) {
+            BigDecimal expected = dec(row.get("gas_fee_amount"));
+            BigDecimal actual = dec(row.get("expense_amount"));
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("WITHDRAWAL_GAS_AMOUNT_MISMATCH", "ERROR",
+                        String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
+                        expected, actual));
+            }
+        }
+        List<Map<String, Object>> withdrawalGasCurrencyRows = jdbc.queryForList(
+                "SELECT DISTINCT w.withdrawal_no, gam.asset_code, w.gas_fee_amount "
+                        + "FROM withdrawal_order w JOIN asset_master gam ON gam.id = w.gas_asset_id "
+                        + "JOIN ledger_entry e ON e.business_type = 'CHAIN_WITHDRAWAL_GAS' "
+                        + "  AND e.business_no = w.withdrawal_no "
+                        + "JOIN ledger_account la ON la.id = e.ledger_account_id AND la.subject_id = 5002 "
+                        + "WHERE w.status = 'CONFIRMED' AND w.gas_fee_amount > 0 "
+                        + "  AND (e.currency <> gam.asset_code OR e.network <> gam.network)");
+        for (Map<String, Object> row : withdrawalGasCurrencyRows) {
+            diffs.add(new Diff("WITHDRAWAL_GAS_CURRENCY_MISMATCH", "ERROR",
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("gas_fee_amount"))));
         }
@@ -309,6 +369,44 @@ public class ReconciliationService {
                         + "    AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash))");
         for (Map<String, Object> row : gasRows) {
             diffs.add(new Diff("SWEEP_GAS_WITHOUT_LEDGER", "ERROR",
+                    "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
+                    String.valueOf(row.get("asset_code")), null, dec(row.get("gas_fee_amount"))));
+        }
+        List<Map<String, Object>> sweepGasAmountRows = jdbc.queryForList(
+                "SELECT t.chain_id, t.tx_hash, gam.asset_code, t.gas_fee_amount, "
+                        + "COALESCE((SELECT SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount "
+                        + "  ELSE -e.amount END) FROM ledger_entry e JOIN ledger_account la "
+                        + "  ON la.id = e.ledger_account_id JOIN ledger_transaction lt "
+                        + "  ON lt.id = e.transaction_id WHERE lt.business_type = 'CHAIN_SWEEP_GAS' "
+                        + "  AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash) "
+                        + "  AND la.subject_id = 5002), 0) AS expense_amount "
+                        + "FROM blockchain_transaction t JOIN asset_master gam ON gam.id = t.gas_asset_id "
+                        + "WHERE t.status = 'CONFIRMED' AND t.gas_fee_amount > 0 "
+                        + "  AND NOT EXISTS (SELECT 1 FROM withdrawal_order w "
+                        + "    WHERE w.chain_id = t.chain_id AND w.tx_hash = t.tx_hash)");
+        for (Map<String, Object> row : sweepGasAmountRows) {
+            BigDecimal expected = dec(row.get("gas_fee_amount"));
+            BigDecimal actual = dec(row.get("expense_amount"));
+            if (expected.compareTo(actual) != 0) {
+                diffs.add(new Diff("SWEEP_GAS_AMOUNT_MISMATCH", "ERROR",
+                        "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
+                        String.valueOf(row.get("asset_code")), expected, actual));
+            }
+        }
+        List<Map<String, Object>> sweepGasCurrencyRows = jdbc.queryForList(
+                "SELECT t.chain_id, t.tx_hash, gam.asset_code, t.gas_fee_amount "
+                        + "FROM blockchain_transaction t JOIN asset_master gam ON gam.id = t.gas_asset_id "
+                        + "WHERE t.status = 'CONFIRMED' AND t.gas_fee_amount > 0 "
+                        + "  AND NOT EXISTS (SELECT 1 FROM withdrawal_order w "
+                        + "    WHERE w.chain_id = t.chain_id AND w.tx_hash = t.tx_hash) "
+                        + "  AND EXISTS (SELECT 1 FROM ledger_entry e JOIN ledger_account la "
+                        + "    ON la.id = e.ledger_account_id JOIN ledger_transaction lt "
+                        + "    ON lt.id = e.transaction_id WHERE lt.business_type = 'CHAIN_SWEEP_GAS' "
+                        + "    AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash) "
+                        + "    AND la.subject_id = 5002 "
+                        + "    AND (e.currency <> gam.asset_code OR e.network <> gam.network))");
+        for (Map<String, Object> row : sweepGasCurrencyRows) {
+            diffs.add(new Diff("SWEEP_GAS_CURRENCY_MISMATCH", "ERROR",
                     "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
                     String.valueOf(row.get("asset_code")), null, dec(row.get("gas_fee_amount"))));
         }

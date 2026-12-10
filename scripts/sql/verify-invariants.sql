@@ -195,3 +195,100 @@ WHERE w.status = 'CONFIRMED'
       WHERE lt.business_type = 'CHAIN_WITHDRAWAL_GAS'
         AND lt.business_no = w.withdrawal_no
   );
+
+-- 提币手续费：确认收入金额必须等于单据 fee_amount（总额法，4002 贷方减借方）
+SELECT 'chain_withdrawal_fee_amount_mismatch' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+WHERE w.status = 'CONFIRMED'
+  AND w.fee_amount > 0
+  AND COALESCE((
+      SELECT SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END)
+      FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'CHAIN_WITHDRAWAL'
+        AND e.business_no = w.withdrawal_no
+        AND la.subject_id = 4002
+  ), 0) <> w.fee_amount;
+
+-- 提币手续费：4002 分录币种/网络必须与提币资产一致
+SELECT 'chain_withdrawal_fee_currency' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+JOIN asset_master am ON am.id = w.asset_id
+WHERE w.status = 'CONFIRMED'
+  AND w.fee_amount > 0
+  AND EXISTS (
+      SELECT 1 FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'CHAIN_WITHDRAWAL'
+        AND e.business_no = w.withdrawal_no
+        AND la.subject_id = 4002
+        AND (e.currency <> am.asset_code OR e.network <> am.network)
+  );
+
+-- 提币 Gas：5002 费用金额必须等于单据 gas_fee_amount
+SELECT 'chain_withdrawal_gas_amount_mismatch' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+WHERE w.status = 'CONFIRMED'
+  AND w.gas_fee_amount > 0
+  AND COALESCE((
+      SELECT SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount ELSE -e.amount END)
+      FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'CHAIN_WITHDRAWAL_GAS'
+        AND e.business_no = w.withdrawal_no
+        AND la.subject_id = 5002
+  ), 0) <> w.gas_fee_amount;
+
+-- 提币 Gas：5002 分录币种/网络必须与 gas 资产一致
+SELECT 'chain_withdrawal_gas_currency' AS check_name, COUNT(*) AS violations
+FROM withdrawal_order w
+JOIN asset_master gam ON gam.id = w.gas_asset_id
+WHERE w.status = 'CONFIRMED'
+  AND w.gas_fee_amount > 0
+  AND EXISTS (
+      SELECT 1 FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      WHERE e.business_type = 'CHAIN_WITHDRAWAL_GAS'
+        AND e.business_no = w.withdrawal_no
+        AND la.subject_id = 5002
+        AND (e.currency <> gam.asset_code OR e.network <> gam.network)
+  );
+
+-- 归集 Gas：5002 费用金额必须等于链上交易 gas_fee_amount（排除提币交易）
+SELECT 'chain_sweep_gas_amount_mismatch' AS check_name, COUNT(*) AS violations
+FROM blockchain_transaction t
+WHERE t.status = 'CONFIRMED'
+  AND t.gas_fee_amount > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM withdrawal_order w
+      WHERE w.chain_id = t.chain_id AND w.tx_hash = t.tx_hash
+  )
+  AND COALESCE((
+      SELECT SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount ELSE -e.amount END)
+      FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      JOIN ledger_transaction lt ON lt.id = e.transaction_id
+      WHERE lt.business_type = 'CHAIN_SWEEP_GAS'
+        AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash)
+        AND la.subject_id = 5002
+  ), 0) <> t.gas_fee_amount;
+
+-- 归集 Gas：5002 分录币种/网络必须与 gas 资产一致
+SELECT 'chain_sweep_gas_currency' AS check_name, COUNT(*) AS violations
+FROM blockchain_transaction t
+JOIN asset_master gam ON gam.id = t.gas_asset_id
+WHERE t.status = 'CONFIRMED'
+  AND t.gas_fee_amount > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM withdrawal_order w
+      WHERE w.chain_id = t.chain_id AND w.tx_hash = t.tx_hash
+  )
+  AND EXISTS (
+      SELECT 1 FROM ledger_entry e
+      JOIN ledger_account la ON la.id = e.ledger_account_id
+      JOIN ledger_transaction lt ON lt.id = e.transaction_id
+      WHERE lt.business_type = 'CHAIN_SWEEP_GAS'
+        AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash)
+        AND la.subject_id = 5002
+        AND (e.currency <> gam.asset_code OR e.network <> gam.network)
+  );
