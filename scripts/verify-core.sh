@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =====================================================================
 # 核心资金链路端到端验证
-# 覆盖：法币入金 -> 链上充值 Mock -> 链上提币 Mock -> 钱包归集 Mock -> 冻结
-#       -> 部分扣款 -> 释放 -> 幂等重放 -> 内部转账 -> 出金成功/失败
+# 覆盖：法币入金 -> 链上充值 Mock -> 链上提币 Mock -> 钱包归集 Mock（含跨币种 Gas）
+#       -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放 -> 内部转账 -> 出金成功/失败
 #       -> 卡授权/清算/退款 -> 对账差异
 # 依赖：应用已启动（默认 http://localhost:8080），curl、python3
 # =====================================================================
@@ -132,6 +132,25 @@ d = json.load(sys.stdin, parse_float=decimal.Decimal)
 print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
 '
 }
+addr_bal_asset() {
+  http GET "/custody/addresses/$1/balance?assetId=$2&chainId=ETHEREUM" | python3 -c '
+import sys, json, decimal
+d = json.load(sys.stdin, parse_float=decimal.Decimal)
+print(format(decimal.Decimal(str(d["balance"])).normalize(), "f"))
+'
+}
+ledger_net() {
+  http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-$1-" | python3 -c '
+import sys, json, decimal
+rows = json.load(sys.stdin, parse_float=decimal.Decimal)
+total = sum((decimal.Decimal(str(r["debit_total"])) - decimal.Decimal(str(r["credit_total"]))
+             for r in rows if r["currency"] == sys.argv[1]), decimal.Decimal(0))
+print(format(total.normalize(), "f"))
+' "$2"
+}
+dec_sub() {
+  python3 -c 'import sys, decimal; print(format(decimal.Decimal(sys.argv[1]) - decimal.Decimal(sys.argv[2]), "f"))' "$1" "$2"
+}
 ledger_1002_usdc() {
   http GET "/ledger/balances?accountNoPrefix=LA-PLATFORM-1002-" | python3 -c '
 import sys, json, decimal
@@ -162,6 +181,38 @@ CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/custody/s
   -d "{\"assetId\":8,\"chainId\":\"ETHEREUM\",\"fromAddress\":\"$DEP_ADDR\",\"toAddress\":\"$HOT_ADDR\",\"amount\":\"999\",\"txHash\":\"0xover$RUN\"}")"
 assert_eq "超地址余额归集被拒绝(HTTP)" "$CODE" "400"
 assert_eq "超余额错误码" "$(cat "$TMP_BODY" | jget code)" "SWEEP_EXCEEDED"
+rm -f "$TMP_BODY"
+
+echo "== 2e. 归集 Gas（跨币种：USDC 归集消耗 ETH，平台自付）=="
+ACC_D="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1003,\"accountType\":\"FUNDING\",\"legalEntityId\":1,\"assetIds\":[5]}" | jget id)"
+ETH_1002_BEFORE="$(ledger_net 1002 ETH)"
+ETH_5002_BEFORE="$(ledger_net 5002 ETH)"
+ETH_TX="0xgas${RUN}${ACC_D}"
+ETH_DEP="$(http POST /custody/deposits/mock "{\"accountId\":$ACC_D,\"assetId\":5,\"amount\":\"1\",\"chainId\":\"ETHEREUM\",\"txHash\":\"$ETH_TX\",\"eventIndex\":0,\"blockNumber\":19000002,\"fromAddress\":\"0xethfrom\",\"toAddress\":\"$DEP_ADDR\"}")"
+assert_eq "Gas 付款地址 ETH 充值状态" "$(echo "$ETH_DEP" | jget status)" "CREDITED"
+assert_eq "归集前充值地址 ETH 余额" "$(addr_bal_asset "$DEP_ADDR" 5)" "1"
+USDC_1002_BEFORE_GAS="$(ledger_net 1002 USDC)"
+
+GAS_SWEEP_BODY="{\"assetId\":8,\"chainId\":\"ETHEREUM\",\"fromAddress\":\"$DEP_ADDR\",\"toAddress\":\"$HOT_ADDR\",\"amount\":\"50.5\",\"gasAssetId\":5,\"gasFeeAmount\":\"0.002\",\"gasPayerAddress\":\"$DEP_ADDR\",\"legalEntityCode\":\"US_ENTITY\",\"txHash\":\"0xgas-sweep$RUN\",\"blockNumber\":19000003}"
+GAS_SWEEP="$(http POST /custody/sweeps "$GAS_SWEEP_BODY")"
+assert_eq "Gas 归集交易状态" "$(echo "$GAS_SWEEP" | jget status)" "CONFIRMED"
+assert_eq "Gas 归集后地址 USDC 余额" "$(addr_bal "$DEP_ADDR")" "0"
+assert_eq "Gas 付款地址 ETH 扣减" "$(addr_bal_asset "$DEP_ADDR" 5)" "0.998"
+ETH_1002_AFTER_GAS="$(ledger_net 1002 ETH)"
+assert_eq "Gas 记账后 1002 ETH 净增加" "$(dec_sub "$ETH_1002_AFTER_GAS" "$ETH_1002_BEFORE")" "0.998"
+assert_eq "Gas 费用科目 5002（借）增加" "$(dec_sub "$(ledger_net 5002 ETH)" "$ETH_5002_BEFORE")" "0.002"
+assert_eq "归集本金不改变 1002 USDC 总额" "$(ledger_net 1002 USDC)" "$USDC_1002_BEFORE_GAS"
+
+REPLAY_GAS="$(http POST /custody/sweeps "$GAS_SWEEP_BODY")"
+assert_eq "重复 Gas 归集幂等标记" "$(echo "$REPLAY_GAS" | jget idempotent)" "True"
+assert_eq "重复 Gas 归集不重复扣 gas" "$(ledger_net 1002 ETH)" "$ETH_1002_AFTER_GAS"
+
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/custody/sweeps" \
+  -H 'Content-Type: application/json' \
+  -d "{\"assetId\":8,\"chainId\":\"ETHEREUM\",\"fromAddress\":\"$HOT_ADDR\",\"toAddress\":\"$DEP_ADDR\",\"amount\":\"1\",\"gasFeeAmount\":\"0.001\",\"txHash\":\"0xgas-missing$RUN\"}")"
+assert_eq "缺失 Gas 资产被拒绝(HTTP)" "$CODE" "400"
+assert_eq "缺失 Gas 资产错误码" "$(cat "$TMP_BODY" | jget code)" "GAS_ASSET_REQUIRED"
 rm -f "$TMP_BODY"
 
 echo "== 3. 冻结 200 -> 部分扣款 95 -> 释放 105 =="

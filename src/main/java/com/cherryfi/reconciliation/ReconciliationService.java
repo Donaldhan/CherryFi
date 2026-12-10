@@ -274,6 +274,18 @@ public class ReconciliationService {
                     String.valueOf(row.get("withdrawal_no")), String.valueOf(row.get("asset_code")),
                     null, dec(row.get("amount"))));
         }
+        List<Map<String, Object>> gasRows = jdbc.queryForList(
+                "SELECT t.chain_id, t.tx_hash, am.asset_code, t.gas_fee_amount "
+                        + "FROM blockchain_transaction t JOIN asset_master am ON am.id = t.gas_asset_id "
+                        + "WHERE t.status = 'CONFIRMED' AND t.gas_fee_amount > 0 "
+                        + "AND NOT EXISTS (SELECT 1 FROM ledger_transaction lt "
+                        + "  WHERE lt.business_type = 'CHAIN_SWEEP_GAS' "
+                        + "    AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash))");
+        for (Map<String, Object> row : gasRows) {
+            diffs.add(new Diff("SWEEP_GAS_WITHOUT_LEDGER", "ERROR",
+                    "CHAIN:" + row.get("chain_id") + ":" + row.get("tx_hash"),
+                    String.valueOf(row.get("asset_code")), null, dec(row.get("gas_fee_amount"))));
+        }
     }
 
     private void checkUnmatchedExternal(List<Diff> diffs) {
@@ -290,7 +302,8 @@ public class ReconciliationService {
      * 链上地址勾稽：平台登记地址（wallet_address）的净余额应等于 1002 链上钱包资产账务净额。
      *
      * <p>流入按金额计，流出按金额 + 网络手续费计，与提币确认时贷记 1002 的口径一致。
-     * 归集发生在两个平台地址之间，净影响为 0。</p>
+     * 归集发生在两个平台地址之间，净影响为 0；归集 Gas 由平台地址以链原生币支付，
+     * 按 gas 资产币种单独扣减，与 5002/1002 的费用分录对应。</p>
      */
     private void checkChainBalance(List<Diff> diffs) {
         Map<String, BigDecimal> ledger = new LinkedHashMap<>();
@@ -302,6 +315,7 @@ public class ReconciliationService {
         for (Map<String, Object> row : ledgerRows) {
             ledger.put(key(row.get("currency"), row.get("network")), dec(row.get("net")));
         }
+        Map<String, BigDecimal> chain = new LinkedHashMap<>();
         List<Map<String, Object>> chainRows = jdbc.queryForList(
                 "SELECT t.chain_id, am.asset_code, "
                         + "SUM(CASE WHEN wa_in.address IS NOT NULL THEN t.amount ELSE 0 END) "
@@ -314,23 +328,30 @@ public class ReconciliationService {
                         + "  ON wa_out.chain_id = t.chain_id AND wa_out.address = t.from_address "
                         + "WHERE t.status = 'CONFIRMED' GROUP BY t.chain_id, am.asset_code");
         for (Map<String, Object> row : chainRows) {
-            String chainId = String.valueOf(row.get("chain_id"));
-            String currency = String.valueOf(row.get("asset_code"));
-            String key = key(currency, chainId);
-            BigDecimal expected = ledger.containsKey(key) ? ledger.remove(key) : BigDecimal.ZERO;
-            BigDecimal actual = dec(row.get("chain_net"));
-            if (expected.compareTo(actual) != 0) {
-                diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + chainId,
-                        currency, expected, actual));
-            }
+            chain.put(key(row.get("asset_code"), row.get("chain_id")), dec(row.get("chain_net")));
         }
-        for (Map.Entry<String, BigDecimal> entry : ledger.entrySet()) {
-            if (entry.getValue().signum() == 0) {
-                continue;
+        // 归集 Gas：仅统计由平台登记地址支付的跨币种 Gas，按 gas 资产币种冲减链上净额
+        List<Map<String, Object>> gasRows = jdbc.queryForList(
+                "SELECT t.chain_id, am.asset_code, SUM(t.gas_fee_amount) AS gas_total "
+                        + "FROM blockchain_transaction t JOIN asset_master am ON am.id = t.gas_asset_id "
+                        + "WHERE t.status = 'CONFIRMED' AND t.gas_fee_amount > 0 "
+                        + "AND EXISTS (SELECT 1 FROM wallet_address wa WHERE wa.chain_id = t.chain_id "
+                        + "  AND wa.address = t.gas_payer_address) "
+                        + "GROUP BY t.chain_id, am.asset_code");
+        for (Map<String, Object> row : gasRows) {
+            chain.merge(key(row.get("asset_code"), row.get("chain_id")), dec(row.get("gas_total")).negate(),
+                    BigDecimal::add);
+        }
+        Set<String> keys = new java.util.LinkedHashSet<>(ledger.keySet());
+        keys.addAll(chain.keySet());
+        for (String k : keys) {
+            BigDecimal expected = ledger.getOrDefault(k, BigDecimal.ZERO);
+            BigDecimal actual = chain.getOrDefault(k, BigDecimal.ZERO);
+            if (expected.compareTo(actual) != 0) {
+                String[] parts = k.split("\\|", 2);
+                diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + parts[1],
+                        parts[0], expected, actual));
             }
-            String[] parts = entry.getKey().split("\\|", 2);
-            diffs.add(new Diff("CHAIN_BALANCE_MISMATCH", "CRITICAL", "CHAIN:" + parts[1],
-                    parts[0], entry.getValue(), BigDecimal.ZERO));
         }
     }
 

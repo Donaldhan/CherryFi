@@ -142,3 +142,25 @@ WHERE w.status = 'CONFIRMED'
       SELECT 1 FROM ledger_transaction t
       WHERE t.business_type = 'CHAIN_WITHDRAWAL' AND t.business_no = w.withdrawal_no
   );
+
+SELECT 'chain_gas_amount_bounds' AS check_name, COUNT(*) AS violations
+FROM blockchain_transaction
+WHERE gas_fee_amount < 0
+   OR (gas_fee_amount > 0 AND gas_asset_id IS NULL)
+   OR (gas_fee_amount > 0 AND gas_payer_address IS NULL);
+
+SELECT 'chain_gas_asset_network' AS check_name, COUNT(*) AS violations
+FROM blockchain_transaction t
+JOIN asset_master am ON am.id = t.gas_asset_id
+WHERE t.gas_fee_amount > 0
+  AND am.network <> t.chain_id;
+
+SELECT 'chain_gas_without_ledger' AS check_name, COUNT(*) AS violations
+FROM blockchain_transaction t
+WHERE t.status = 'CONFIRMED'
+  AND t.gas_fee_amount > 0
+  AND NOT EXISTS (
+      SELECT 1 FROM ledger_transaction lt
+      WHERE lt.business_type = 'CHAIN_SWEEP_GAS'
+        AND lt.business_no = CONCAT(t.chain_id, ':', t.tx_hash)
+  );

@@ -23,7 +23,7 @@ import org.springframework.transaction.annotation.Transactional;
  *   <li><b>提币</b>：创建提币单并冻结 {@code amount + fee_amount}，模拟广播写入 {@code tx_hash}，
  *       确认时扣减冻结并贷记 1002，失败时释放冻结。</li>
  *   <li><b>归集</b>：平台自有地址之间的链上划转，只记录链上交易与地址余额，不改变客户负债和 1002 总额，
- *       因此<b>不产生账务分录</b>。</li>
+ *       因此归集本金<b>不产生账务分录</b>；Gas 由平台自付，单独记为 5002 费用（跨币种，如 ERC20 归集消耗 ETH）。</li>
  * </ul>
  * <p>所有资金变更仍统一经 FundsService，在同一 MySQL 事务内完成余额、分录与外部流水。</p>
  */
@@ -272,11 +272,15 @@ public class CustodyService {
     /**
      * 模拟一笔平台自有地址之间的链上归集（如充值地址 → 热钱包）。
      *
-     * <p>归集不改变客户负债与 1002 链上钱包资产总额，只记录链上交易与地址余额，因此不写账务分录。</p>
+     * <p>归集本金不改变客户负债与 1002 链上钱包资产总额，因此不记账；但 Gas 由平台自付，
+     * 归集 ERC20/TRC20 时消耗的是链原生币（如 ETH），需要跨币种单独记为费用：
+     * 借 5002 链上网络手续费 / 贷 1002 链上钱包资产（gas 资产）。</p>
      */
     @Transactional
     public Map<String, Object> sweep(long assetId, String chainId, String fromAddress, String toAddress,
-                                     BigDecimal amount, String txHash, Long blockNumber) {
+                                     BigDecimal amount, BigDecimal gasFeeAmount, Long gasAssetId,
+                                     String gasPayerAddress, String legalEntityCode,
+                                     String txHash, Long blockNumber) {
         Map<String, Object> asset = requireChainAsset(assetId, chainId);
         if (fromAddress.equals(toAddress)) {
             throw new BizException("INVALID_SWEEP", "归集转出与转入地址不能相同");
@@ -291,6 +295,22 @@ public class CustodyService {
             result.put("ledgerImpact", "NONE");
             return result;
         }
+        BigDecimal gasFee = gasFeeAmount == null ? BigDecimal.ZERO : gasFeeAmount;
+        if (gasFee.signum() < 0) {
+            throw new BizException("INVALID_GAS_FEE", "Gas 费用不能为负数");
+        }
+        String gasPayer = null;
+        String gasCurrency = null;
+        String entity = null;
+        if (gasFee.signum() > 0) {
+            if (gasAssetId == null) {
+                throw new BizException("GAS_ASSET_REQUIRED", "支付 Gas 时必须指定 gasAssetId");
+            }
+            Map<String, Object> gasAsset = requireChainAsset(gasAssetId, chainId);
+            gasCurrency = String.valueOf(gasAsset.get("asset_code"));
+            gasPayer = gasPayerAddress == null || gasPayerAddress.isBlank() ? fromAddress : gasPayerAddress;
+            entity = requireLegalEntity(legalEntityCode);
+        }
         BigDecimal fromBalance = addressNet(assetId, chainId, fromAddress);
         if (fromBalance.compareTo(amount) < 0) {
             throw new BizException("SWEEP_EXCEEDED",
@@ -301,13 +321,27 @@ public class CustodyService {
         ensurePlatformAddress(chainId, assetId, fromAddress, "SWEEP");
         ensurePlatformAddress(chainId, assetId, toAddress, "SWEEP");
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
-                        + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
-                        + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0, ?, 'CONFIRMED', NOW(3), NOW(3))",
-                chainId, txHash, blockNumber, fromAddress, toAddress, assetId, amount, MOCK_CONFIRMATIONS);
+                        + "to_address, asset_id, amount, fee_amount, gas_asset_id, gas_fee_amount, gas_payer_address, "
+                        + "confirmation_count, status, created_at, updated_at) "
+                        + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 'CONFIRMED', NOW(3), NOW(3))",
+                chainId, txHash, blockNumber, fromAddress, toAddress, assetId, amount,
+                gasAssetId, gasFee, gasPayer, MOCK_CONFIRMATIONS);
         jdbc.update("INSERT INTO blockchain_event (chain_id, tx_hash, event_index, event_type, asset_id, "
                         + "from_address, to_address, amount, block_number, confirmation_status, created_at) "
                         + "VALUES (?, ?, 0, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3))",
                 chainId, txHash, eventType, assetId, fromAddress, toAddress, amount, blockNumber);
+
+        String gasLedgerTransactionNo = null;
+        if (gasFee.signum() > 0) {
+            // Gas 付款地址属于平台，登记后其原生币流出参与 CHAIN 对账
+            ensurePlatformAddress(chainId, gasAssetId, gasPayer, "SWEEP");
+            fundsService.chargeChainGas("CHAIN_SWEEP_GAS", chainId + ":" + txHash, gasAssetId, gasFee, entity,
+                    "CHAIN-SWEEP-GAS:" + chainId + ":" + txHash);
+            List<String> gasLtx = jdbc.queryForList("SELECT transaction_no FROM ledger_transaction "
+                            + "WHERE business_type = 'CHAIN_SWEEP_GAS' AND business_no = ? ORDER BY id DESC LIMIT 1",
+                    String.class, chainId + ":" + txHash);
+            gasLedgerTransactionNo = gasLtx.isEmpty() ? null : gasLtx.get(0);
+        }
 
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("chainId", chainId);
@@ -317,6 +351,11 @@ public class CustodyService {
         result.put("fromAddress", fromAddress);
         result.put("toAddress", toAddress);
         result.put("amount", amount);
+        result.put("gasAssetId", gasAssetId);
+        result.put("gasAssetCode", gasCurrency);
+        result.put("gasFeeAmount", gasFee);
+        result.put("gasPayerAddress", gasPayer);
+        result.put("gasLedgerTransactionNo", gasLedgerTransactionNo);
         result.put("status", "CONFIRMED");
         result.put("ledgerImpact", "NONE");
         result.put("idempotent", false);
@@ -325,6 +364,7 @@ public class CustodyService {
 
     /**
      * 地址余额视图：按 {@code blockchain_transaction} 汇总流入减流出，仅用于演示归集前后分布。
+     * Gas 由付款地址以链原生币支付，计入该 gas 资产的流出。
      */
     public Map<String, Object> addressBalance(long assetId, String chainId, String address) {
         Map<String, Object> asset = requireChainAsset(assetId, chainId);
@@ -334,6 +374,7 @@ public class CustodyService {
         BigDecimal outflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
                         + "WHERE chain_id = ? AND asset_id = ? AND status = 'CONFIRMED' AND from_address = ?",
                 BigDecimal.class, chainId, assetId, address);
+        outflow = outflow.add(gasOutflow(assetId, chainId, address));
         Map<String, Object> result = new LinkedHashMap<>();
         result.put("address", address);
         result.put("chainId", chainId);
@@ -415,7 +456,20 @@ public class CustodyService {
     }
 
     /**
-     * 地址净余额 = 确认态链上交易流入 - 流出。
+     * 校验并返回法律实体编码；Gas 记账必须落在真实存在的实体上。
+     */
+    private String requireLegalEntity(String legalEntityCode) {
+        String entity = legalEntityCode == null || legalEntityCode.isBlank() ? "US_ENTITY" : legalEntityCode;
+        Integer count = jdbc.queryForObject("SELECT COUNT(*) FROM legal_entity WHERE entity_code = ?",
+                Integer.class, entity);
+        if (count == null || count == 0) {
+            throw new BizException("LEGAL_ENTITY_NOT_FOUND", "法律实体不存在: " + entity);
+        }
+        return entity;
+    }
+
+    /**
+     * 地址净余额 = 确认态链上交易流入 - 流出 - 该地址支付的 Gas（同资产）。
      */
     private BigDecimal addressNet(long assetId, String chainId, String address) {
         BigDecimal inflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
@@ -424,7 +478,16 @@ public class CustodyService {
         BigDecimal outflow = jdbc.queryForObject("SELECT COALESCE(SUM(amount), 0) FROM blockchain_transaction "
                         + "WHERE chain_id = ? AND asset_id = ? AND status = 'CONFIRMED' AND from_address = ?",
                 BigDecimal.class, chainId, assetId, address);
-        return inflow.subtract(outflow);
+        return inflow.subtract(outflow).subtract(gasOutflow(assetId, chainId, address));
+    }
+
+    /**
+     * 地址以指定资产支付的 Gas 合计。
+     */
+    private BigDecimal gasOutflow(long assetId, String chainId, String address) {
+        return jdbc.queryForObject("SELECT COALESCE(SUM(gas_fee_amount), 0) FROM blockchain_transaction "
+                        + "WHERE chain_id = ? AND gas_asset_id = ? AND status = 'CONFIRMED' AND gas_payer_address = ?",
+                BigDecimal.class, chainId, assetId, address);
     }
 
     private String ledgerNoOf(String businessType, String businessNo) {

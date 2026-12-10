@@ -93,12 +93,19 @@ public class CustodyController {
 
     @PostMapping("/sweeps")
     public Map<String, Object> sweep(@RequestBody Map<String, Object> body) {
+        Object gasFee = body.get("gasFeeAmount");
+        BigDecimal gasFeeAmount = gasFee == null || String.valueOf(gasFee).isBlank()
+                ? BigDecimal.ZERO : Req.dec(body, "gasFeeAmount");
         return custodyService.sweep(
                 Req.lng(body, "assetId"),
                 Req.str(body, "chainId"),
                 Req.str(body, "fromAddress"),
                 Req.str(body, "toAddress"),
                 Req.dec(body, "amount"),
+                gasFeeAmount,
+                Req.lngOrNull(body, "gasAssetId"),
+                Req.strOr(body, "gasPayerAddress", null),
+                Req.strOr(body, "legalEntityCode", null),
                 Req.str(body, "txHash"),
                 Req.lngOrNull(body, "blockNumber"));
     }

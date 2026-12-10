@@ -241,6 +241,31 @@ public class FundsService {
     }
 
     /**
+     * 平台承担链上 Gas 费用：借 5002 链上网络手续费 / 贷 1002 链上钱包资产。
+     *
+     * <p>Gas 由平台自有钱包支付，不涉及用户账户余额，因此不走 account_balance 与 funds_operation，
+     * 只写账务分录；幂等由账务业务唯一键兜底。</p>
+     */
+    @Transactional
+    public Map<String, Object> chargeChainGas(String businessType, String businessNo, long gasAssetId,
+                                              BigDecimal amount, String legalEntity, String idempotencyKey) {
+        if (amount == null || amount.signum() <= 0) {
+            throw new BizException("LEDGER_INVALID", "Gas 费用必须大于零");
+        }
+        AssetInfo asset = asset(gasAssetId);
+        String expenseAccount = ensurePlatform("5002", legalEntity, asset);
+        String assetAccount = ensurePlatform("1002", legalEntity, asset);
+        return ledgerService.post(new PostCommand(businessType, businessNo, "GAS_FEE",
+                idempotencyKey + "-LEDGER", "GAS_FEE", legalEntity, asset.code,
+                "链上网络手续费 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(expenseAccount, asset.code, asset.network, "DEBIT",
+                                amount, "平台链上网络手续费"),
+                        new EntryLine(assetAccount, asset.code, asset.network, "CREDIT",
+                                amount, "链上钱包资产支付 Gas"))));
+    }
+
+    /**
      * 内部转账：两个账户必须同一法律实体、同一资产，按固定顺序更新以降低死锁概率。
      */
     @Transactional

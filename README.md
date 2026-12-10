@@ -79,7 +79,7 @@ scripts/
 | Card Issuing | 卡产品、卡账户、授权、清算、退款、拒付 | `card_*` | 否，通过 Funds |
 | Treasury | 平台实际资金账户、头寸、结算、外部流水 | `treasury_*`、`settlement_order`、`external_*` | 维护平台资金视图 |
 | Reconciliation | 业务、账务、账户、外部多维对账与差异 | `reconciliation_*` | 否，只发现差异 |
-| Custody | 链上事件、充值单、提币单、钱包归集、充提记账（Mock） | `wallet*`、`blockchain_*`、`deposit_order`、`withdrawal_order` | 否，通过 Funds；归集不记账 |
+| Custody | 链上事件、充值单、提币单、钱包归集、充提记账（Mock） | `wallet*`、`blockchain_*`、`deposit_order`、`withdrawal_order` | 否，通过 Funds；归集本金不记账、Gas 记 5002 |
 | Exchange（预留） | 报价、兑换、成交、流动性 | `exchange_*`、`liquidity_provider` | 预留 |
 
 **核心边界**：Account ≠ Ledger，Ledger ≠ Treasury，Payment ≠ Clearing，Card ≠ Account。任何业务模块都不得绕过 Funds 直接修改用户余额。
@@ -177,7 +177,7 @@ Ledger 用户总负债 = 可用资金负债 + 冻结资金负债
 | 表 | 说明 |
 | --- | --- |
 | `wallet` / `wallet_address` | 热/温/冷钱包与地址归属登记；充值地址自动登记为 `DEPOSIT`，热钱包/归集地址登记为 `SWEEP`，用于 `CHAIN` 对账 |
-| `blockchain_transaction` | 链上原始交易，`(chain_id, tx_hash, event_index)` 唯一 |
+| `blockchain_transaction` | 链上原始交易，`(chain_id, tx_hash, event_index)` 唯一；`gas_asset_id` / `gas_fee_amount` / `gas_payer_address` 记录跨币种归集 Gas |
 | `blockchain_event` | 标准化事件，与上表同键，`event_type` 区分原生/Token 转账 |
 | `deposit_order` | 充值订单，状态 `DETECTED → CONFIRMING → CONFIRMED → CREDITED` |
 | `withdrawal_order` | 提币订单，状态 `FROZEN → BROADCASTED → CONFIRMED / FAILED` |
@@ -220,11 +220,22 @@ POST /custody/withdrawals/{no}/fail
 POST /custody/sweeps
   1. 校验资产为 CRYPTO、chainId 与 network 一致、from ≠ to、金额 ≤ 转出地址余额
   2. 写入 blockchain_transaction + blockchain_event（内部划转，CONFIRMED）
-  3. 不调用 Funds/Ledger，不写 external_transaction
-  4. 地址余额通过 blockchain_transaction 流入 - 流出推导
+  3. 归集本金不调用 Funds/Ledger，不写 external_transaction
+  4. Gas 若由平台支付（跨币种，如 ERC20 归集消耗 ETH）：
+     Funds.chargeChainGas → 借 5002 链上网络手续费 / 贷 1002 链上钱包资产（gas 资产）
+  5. 地址余额通过 blockchain_transaction 流入 - 流出推导
 ```
 
-归集是平台自有地址之间的划转（充值地址 → 热钱包），**不改变客户负债与 1002 链上钱包资产总额**，因此不产生账务分录；若错误记账会导致重复计提资产。
+归集是平台自有地址之间的划转（充值地址 → 热钱包），**归集本金不改变客户负债与 1002 链上钱包资产总额**，因此不产生账务分录；若对本金错误记账会导致重复计提资产。
+
+Gas 由**平台自付**，不从用户充值金额中扣除，属于平台运营成本：
+
+| 事项 | 分录 | 影响 |
+| --- | --- | --- |
+| 归集本金（如 100 USDC） | 无 | 平台内部地址划转，客户负债与 1002 总额不变 |
+| Gas（如 0.002 ETH） | 借 5002 链上网络手续费 / 贷 1002 链上钱包资产 | 平台费用增加、1002 相应币种减少，客户负债不变 |
+
+Gas 与归集资产通常是不同币种（USDC-ERC20 归集消耗 ETH），因此单独记录在 `gas_asset_id + gas_fee_amount`，不复用同币种的 `fee_amount`。Mock 不校验 Gas 钱包原生币余额（真实实现需先为热钱包充值原生币），但会登记 Gas 付款地址用于 `CHAIN` 对账。
 
 因此链上充提与其他资金业务共用同一套余额与账务模型，对账可直接覆盖。
 
@@ -312,13 +323,13 @@ WHERE account_id = ? AND asset_id = ?
 | `LEDGER_BALANCE` | 账务余额快照与分录汇总是否一致（按账户 + 币种 + 网络） |
 | `TX_ENTRY` | `POSTED` 交易是否缺分录、是否存在孤立分录 |
 | `ACCOUNT_LEDGER` | 账户余额与账务用户负债（`2001 + 2003`）是否一致 |
-| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录 |
+| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录 |
 | `BANK` | 外部流水 `PENDING` 未匹配 |
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
 | `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
 | `TRIAL_BALANCE` | 试算平衡：按法律实体 + 币种 + 网络，借方发生额合计必须等于贷方发生额合计 |
 
-`CHAIN` 口径：平台地址流入按金额、流出按 `金额 + 网络手续费` 计，与提币贷记 1002 的口径一致；归集发生在两个平台地址之间，净影响为 0。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。
+`CHAIN` 口径：平台地址流入按金额、流出按 `金额 + 网络手续费` 计，与提币贷记 1002 的口径一致；归集本金发生在两个平台地址之间，净影响为 0；归集 Gas 按 `gas_asset_id` 对应币种从平台地址流出中扣减，与 `借 5002 / 贷 1002` 的费用分录对应。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。
 
 任务统计口径：`total_count` 为实际执行的检查项数，`matched_count` 为无差异的检查项数，`unmatched_count` 为有差异的检查项数，`difference_count` 为差异明细条数。
 
@@ -332,8 +343,9 @@ WHERE account_id = ? AND asset_id = ?
 - 资产网络必须与 `asset_master.network` 一致（如 USDC-ERC20 只能走 `ETHEREUM`），防止跨链错记。
 - 提币申请冻结 `amount + fee_amount`，幂等键落在 `funds_operation`，重复请求返回同一提币单且不重复冻结。
 - 提币只有在 `BROADCASTED` 且已写入 `tx_hash` 后才能确认；确认/失败与余额、分录、链上交易、外部流水同一事务提交。
-- 归集只写链上交易，不触碰 Funds/Ledger；金额不得超过转出地址余额，幂等键为 `(chain_id, tx_hash, 0)`。
-- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）。
+- 归集只写链上交易，不触碰 Funds/Ledger 的余额与用户负债；金额不得超过转出地址余额，幂等键为 `(chain_id, tx_hash, 0)`。
+- 归集 Gas 由平台自付，按 Gas 资产跨币种记账：借 `5002` / 贷 `1002`；Gas 与归集本金在同一事务内落库，重复归集不会重复计提费用。
+- SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）、Gas 金额/资产网络/费用分录完整性。
 
 ### 4.7 账户间划转的并发与安全
 
@@ -371,7 +383,7 @@ WHERE account_id = ? AND asset_id = ?
 | POST | `/custody/withdrawals` | 创建链上提币单（冻结 amount + fee） |
 | POST | `/custody/withdrawals/{no}/broadcast`、`/confirm`、`/fail` | 模拟广播、确认、失败 |
 | GET | `/custody/withdrawals/{no}`、`/custody/withdrawals?accountId=` | 链上提币单详情、账户提币记录 |
-| POST | `/custody/sweeps` | 模拟钱包归集（平台地址间划转，不记账） |
+| POST | `/custody/sweeps` | 模拟钱包归集（平台地址间划转不记账；可选 `gasAssetId/gasFeeAmount` 记 5002 费用） |
 | GET | `/custody/addresses/{address}/balance?assetId=&chainId=` | 地址余额视图（流入 - 流出） |
 | GET | `/treasury/accounts`、`/treasury/settlements`、`/treasury/external-transactions` | 资金账户、结算、外部流水 |
 | POST | `/reconciliation/tasks`、`/tasks/{taskNo}/run` | 创建并执行对账 |
@@ -426,11 +438,12 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 链上充值 Mock：`1002` 入账、账务过账、重复链上事件幂等、未开通资产被拒绝；
 - 链上提币 Mock：冻结含手续费、广播、确认扣款、重复请求幂等、失败释放冻结；
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
+- 归集 Gas（跨币种）：ETH 余额扣减、`借 5002 / 贷 1002` 费用分录、本金不改变 `1002` USDC 总额、重复归集不重复扣 Gas、缺失 `gasAssetId` 被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账执行 8 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 18 项不变量全部为 0。
+- SQL 层 22 项不变量全部为 0。
 
 链上充值示例：
 
@@ -459,13 +472,22 @@ curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals/{withdrawalNo}
 curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals/{withdrawalNo}/confirm
 ```
 
-钱包归集示例（不产生账务分录）：
+钱包归集示例（本金不产生账务分录；Gas 由平台自付，记 5002 费用）：
 
 ```bash
+# 无 Gas 归集
 curl -sS -X POST http://localhost:8080/api/v1/custody/sweeps \
   -H 'Content-Type: application/json' \
   -d '{"assetId":8,"chainId":"ETHEREUM","fromAddress":"MOCK-DEPOSIT-1",
        "toAddress":"MOCK-HOT-WALLET-ETHEREUM","amount":"100","txHash":"0xsweep001"}'
+
+# 跨币种 Gas 归集：归集 USDC（assetId=8），消耗 0.002 ETH（gasAssetId=5）
+curl -sS -X POST http://localhost:8080/api/v1/custody/sweeps \
+  -H 'Content-Type: application/json' \
+  -d '{"assetId":8,"chainId":"ETHEREUM","fromAddress":"MOCK-DEPOSIT-1",
+       "toAddress":"MOCK-HOT-WALLET-ETHEREUM","amount":"100",
+       "gasAssetId":5,"gasFeeAmount":"0.002","gasPayerAddress":"MOCK-DEPOSIT-1",
+       "legalEntityCode":"US_ENTITY","txHash":"0xsweep002"}'
 
 curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREUM/balance?assetId=8&chainId=ETHEREUM"
 ```
@@ -489,7 +511,7 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 本期明确不包含：
 
 - 真实银行、卡组织、Processor、区块链节点、MPC/HSM、KMS 对接：银行/卡/链均以 Mock 适配器代替，链上充值通过 `/custody/deposits/mock` 模拟已确认事件。
-- 链上提币的签名、广播、确认以 `/custody/withdrawals/*` 模拟；钱包归集以 `/custody/sweeps` 模拟链上划转（不记账）。`wallet*` 由 Mock 自动登记平台地址（`DEPOSIT/SWEEP`）用于 `CHAIN` 对账，真实节点监听、地址分配、托管钱包与归集调度未实现。
+- 链上提币的签名、广播、确认以 `/custody/withdrawals/*` 模拟；钱包归集以 `/custody/sweeps` 模拟链上划转（本金不记账，Gas 记 5002 费用）。`wallet*` 由 Mock 自动登记平台地址（`DEPOSIT/SWEEP`）用于 `CHAIN` 对账，真实节点监听、地址分配、托管钱包与归集调度未实现；Mock 不校验 Gas 钱包原生币余额。
 - 真实 Kafka 集群（Outbox 表 + 日志发布器，接口保持可替换）。
 - 完整 KYC/KYB/AML/制裁筛查流程。
 - Exchange 的报价、成交、做市商对接。
