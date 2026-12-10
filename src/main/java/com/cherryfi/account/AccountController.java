@@ -49,6 +49,11 @@ public class AccountController {
         return accountService.balance(accountId, assetId);
     }
 
+    @GetMapping("/{accountId}/trading-summary")
+    public Map<String, Object> tradingSummary(@PathVariable long accountId) {
+        return accountService.tradingSummary(accountId);
+    }
+
     @GetMapping
     public List<Map<String, Object>> list(@RequestParam String holderType, @RequestParam long holderId) {
         return accountService.listByHolder(holderType.toUpperCase(), holderId);

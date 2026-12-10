@@ -228,6 +228,48 @@ assert_eq "清算后剩余冻结释放" "$(bal "$ACC_A" 1 frozen_balance)" "0"
 http POST "/cards/authorizations/$AUTH_NO/refunds" "{\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-CARD-REF-$RUN\"}" >/dev/null
 assert_eq "卡退款 10 后总余额" "$(bal "$ACC_A" 1 total_balance)" "620"
 
+echo "== 8b. 资金账户 -> 统一交易账户 =="
+TRD="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1001,\"accountType\":\"TRADING\",\"legalEntityId\":1,\"assetIds\":[1,8]}" | jget id)"
+TRD2="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1002,\"accountType\":\"TRADING\",\"legalEntityId\":1,\"assetIds\":[1]}" | jget id)"
+ACC_F2="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1001,\"accountType\":\"FUNDING\",\"legalEntityId\":1,\"assetIds\":[1]}" | jget id)"
+assert_eq "交易账户初始余额" "$(bal "$TRD" 1 total_balance)" "0"
+
+FTT_BODY="{\"fromAccountId\":$ACC_A,\"toAccountId\":$TRD,\"assetId\":1,\"amount\":\"100\",\"idempotencyKey\":\"VERIFY-FTT-$RUN\"}"
+FTT="$(http POST /funds/funding-to-trading "$FTT_BODY")"
+FTT_BIZ="$(echo "$FTT" | jget businessNo)"
+assert_eq "转入后资金账户余额" "$(bal "$ACC_A" 1 available_balance)" "520"
+assert_eq "转入后交易账户余额" "$(bal "$TRD" 1 available_balance)" "100"
+assert_eq "交易账户汇总类型" "$(http GET "/accounts/$TRD/trading-summary" | jget accountType)" "TRADING"
+assert_eq "划转后两账户总额" "$(python3 -c 'import sys, decimal; print(decimal.Decimal(sys.argv[1]) + decimal.Decimal(sys.argv[2]))' "$(bal "$ACC_A" 1 total_balance)" "$(bal "$TRD" 1 total_balance)")" "620"
+
+REPLAY_FTT="$(http POST /funds/funding-to-trading "$FTT_BODY")"
+assert_eq "重复划转返回同一业务号" "$(echo "$REPLAY_FTT" | jget business_no)" "$FTT_BIZ"
+assert_eq "重复划转不重复扣款" "$(bal "$ACC_A" 1 available_balance)" "520"
+
+http POST /funds/trading-to-funding "{\"fromAccountId\":$TRD,\"toAccountId\":$ACC_A,\"assetId\":1,\"amount\":\"40\",\"idempotencyKey\":\"VERIFY-TTF-$RUN\"}" >/dev/null
+assert_eq "转回后交易账户余额" "$(bal "$TRD" 1 available_balance)" "60"
+assert_eq "转回后资金账户余额" "$(bal "$ACC_A" 1 available_balance)" "560"
+
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/funding-to-trading" \
+  -H 'Content-Type: application/json' \
+  -d "{\"fromAccountId\":$ACC_A,\"toAccountId\":$TRD2,\"assetId\":1,\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-FTT-XUSER-$RUN\"}")"
+assert_eq "跨持有人划转被拒绝(HTTP)" "$CODE" "400"
+assert_eq "跨持有人错误码" "$(cat "$TMP_BODY" | jget code)" "HOLDER_MISMATCH"
+
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/funding-to-trading" \
+  -H 'Content-Type: application/json' \
+  -d "{\"fromAccountId\":$ACC_A,\"toAccountId\":$ACC_F2,\"assetId\":1,\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-FTT-TYPE-$RUN\"}")"
+assert_eq "转入非交易账户被拒绝(HTTP)" "$CODE" "400"
+assert_eq "账户类型错误码" "$(cat "$TMP_BODY" | jget code)" "ACCOUNT_TYPE_INVALID"
+
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/funding-to-trading" \
+  -H 'Content-Type: application/json' \
+  -d "{\"fromAccountId\":$ACC_A,\"toAccountId\":$TRD,\"assetId\":8,\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-FTT-ASSET-$RUN\"}")"
+assert_eq "未开通资产划转被拒绝(HTTP)" "$CODE" "400"
+assert_eq "未开通资产错误码" "$(cat "$TMP_BODY" | jget code)" "ASSET_NOT_OPEN"
+rm -f "$TMP_BODY"
+
 echo "== 9. 全量对账 =="
 TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"ALL\",\"legalEntityId\":1,\"businessDate\":\"2026-12-10\"}")"
 TASK_NO="$(echo "$TASK" | jget task_no)"

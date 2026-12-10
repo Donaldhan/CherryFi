@@ -90,7 +90,7 @@ scripts/
 
 ### 3.1 资金账户与余额
 
-- `account`：统一账户主体（USER / ORGANIZATION），按账户类型扩展 FUNDING / PAYMENT / CARD 等。
+- `account`：统一账户主体（USER / ORGANIZATION），账户类型支持 FUNDING / PAYMENT / CARD / TRADING / UNIFIED_TRADING 等。
 - `account_asset`：一个账户持有多个法币或链上资产；资产与网络是两个维度（USDT-ERC20 ≠ USDT-TRC20）。
 - `account_balance`：余额投影，满足 `total_balance = available_balance + frozen_balance`。
 - `account_hold`：独立冻结记录，`remaining = hold_amount - consumed_amount - released_amount`。
@@ -227,6 +227,25 @@ POST /custody/sweeps
 
 因此链上充提与其他资金业务共用同一套余额与账务模型，对账可直接覆盖。
 
+### 3.7 资金账户与统一交易账户（Mock）
+
+统一交易账户以 `account.account_type = TRADING / UNIFIED_TRADING` 表示，与 `FUNDING` 账户属于同一持有人：
+
+| 动作 | 接口 | 记账 |
+| --- | --- | --- |
+| 资金账户 → 交易账户 | `POST /funds/funding-to-trading` | 借 2001（资金账户）/ 贷 2001（交易账户） |
+| 交易账户 → 资金账户 | `POST /funds/trading-to-funding` | 借 2001（交易账户）/ 贷 2001（资金账户） |
+
+划转规则（由 `FundsService.userAccountTransfer` 统一校验）：
+
+1. 同 `holder_type + holder_id`，禁止跨用户划转；
+2. 同法律实体，同资产（跨资产需 Exchange 兑换，未实现）；
+3. 账户类型必须匹配方向：`FUNDING → TRADING/UNIFIED_TRADING` 或反向；
+4. 双方账户 `ACTIVE` 且已开通该资产；
+5. 幂等键落在 `funds_operation`，重复请求返回同一业务号、不重复扣款。
+
+由于只做用户可用负债的账户间重分类，**客户总负债不变**，交易账户余额立即可以参与冻结/扣款。`GET /accounts/{id}/trading-summary` 返回按资产聚合的可用/冻结/总额；不做跨资产折算，因此没有统一购买力、保证金率或风险度。
+
 ---
 
 ## 4. 关键实现说明
@@ -307,6 +326,12 @@ WHERE account_id = ? AND asset_id = ?
 - 归集只写链上交易，不触碰 Funds/Ledger；金额不得超过转出地址余额，幂等键为 `(chain_id, tx_hash, 0)`。
 - SQL 不变量额外校验：充值/提币/链上交易金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）。
 
+### 4.7 账户间划转的并发与安全
+
+- 转出使用条件更新 `WHERE available_balance >= ?`，并发下不会透支。
+- 转入与转出在同一事务内完成，并同时写 `funds_operation`、`ledger_transaction`、`ledger_entry`，不存在"余额已扣、分录未写"的中间态。
+- `transfer`（通用内部转账）保持宽松语义用于平台内调拨；`funding-to-trading` / `trading-to-funding` 额外强制持有人、实体、账户类型与资产开通校验，避免用户跨账户或跨实体搬运资金。
+
 ---
 
 ## 5. API 一览
@@ -321,7 +346,9 @@ WHERE account_id = ? AND asset_id = ?
 | POST | `/funds/holds/{holdNo}/release` | 释放 |
 | POST | `/funds/holds/{holdNo}/commit` | 消耗冻结（扣款） |
 | POST | `/funds/credits`、`/funds/debits` | 入账、扣减 |
-| POST | `/funds/transfers` | 内部转账 |
+| POST | `/funds/transfers` | 内部转账（平台内调拨） |
+| POST | `/funds/funding-to-trading`、`/funds/trading-to-funding` | 资金账户与统一交易账户互转 |
+| GET | `/accounts/{id}/trading-summary` | 交易账户按资产余额汇总 |
 | GET | `/ledger/accounts/{accountNo}/balance`、`/entries` | 账务余额、分录 |
 | GET | `/ledger/transactions/{transactionNo}` | 账务交易详情 |
 | POST | `/ledger/transactions/{transactionNo}/reverse` | 冲正 |
@@ -390,6 +417,7 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 链上充值 Mock：`1002` 入账、账务过账、重复链上事件幂等、未开通资产被拒绝；
 - 链上提币 Mock：冻结含手续费、广播、确认扣款、重复请求幂等、失败释放冻结；
 - 钱包归集 Mock：地址余额变化、`1002` 总额不变、重复归集幂等、超地址余额被拒绝；
+- 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账差异数为 0；
 - 并发扣款不超扣、不出现负余额；
@@ -456,6 +484,7 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 - 真实 Kafka 集群（Outbox 表 + 日志发布器，接口保持可替换）。
 - 完整 KYC/KYB/AML/制裁筛查流程。
 - Exchange 的报价、成交、做市商对接。
+- 统一交易账户的跨资产折算、保证金率、统一购买力与风控限额；当前仅支持同资产账户间划转与按资产余额汇总。
 
 扩展方向：
 
@@ -465,4 +494,5 @@ curl -sS "http://localhost:8080/api/v1/custody/addresses/MOCK-HOT-WALLET-ETHEREU
 4. 以真实的节点监听器替换 `/custody/deposits/mock`：沿用 `chain_id + tx_hash + event_index` 幂等键，补充确认数策略与 REORG 回滚。
 5. 接入真实签名服务与节点广播，在现有 `FROZEN → BROADCASTED → CONFIRMED/FAILED` 上补充 `APPROVING/SIGNING` 审批与 REORG 回滚。
 6. 将 `wallet` / `wallet_address` 接入真实托管：地址分配、地址-用户绑定、归集阈值与自动归集调度。
-7. 增加账期关账、批量过账、余额影子表重建与差异工单审批。
+7. 统一交易账户引入折价率/保证金模型，计算跨资产统一购买力并接入交易风控。
+8. 增加账期关账、批量过账、余额影子表重建与差异工单审批。

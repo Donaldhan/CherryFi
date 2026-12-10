@@ -81,6 +81,26 @@ public class FundsController {
                 Req.str(body, "idempotencyKey"));
     }
 
+    @PostMapping("/funding-to-trading")
+    public Map<String, Object> fundingToTrading(@RequestBody Map<String, Object> body) {
+        return fundsService.fundingToTrading(
+                Req.lng(body, "fromAccountId"),
+                Req.lng(body, "toAccountId"),
+                Req.lng(body, "assetId"),
+                Req.dec(body, "amount"),
+                Req.str(body, "idempotencyKey"));
+    }
+
+    @PostMapping("/trading-to-funding")
+    public Map<String, Object> tradingToFunding(@RequestBody Map<String, Object> body) {
+        return fundsService.tradingToFunding(
+                Req.lng(body, "fromAccountId"),
+                Req.lng(body, "toAccountId"),
+                Req.lng(body, "assetId"),
+                Req.dec(body, "amount"),
+                Req.str(body, "idempotencyKey"));
+    }
+
     @GetMapping("/holds/{holdNo}")
     public Map<String, Object> holdDetail(@PathVariable String holdNo) {
         return fundsService.holdDetail(holdNo);

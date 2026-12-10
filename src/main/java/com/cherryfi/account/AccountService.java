@@ -152,6 +152,25 @@ public class AccountService {
         return account;
     }
 
+    /**
+     * 统一交易账户汇总视图：按资产列出可用/冻结/总额，不做跨资产折算。
+     */
+    public Map<String, Object> tradingSummary(long accountId) {
+        Map<String, Object> account = accountRow(accountId);
+        String accountType = String.valueOf(account.get("account_type"));
+        if (!List.of("TRADING", "UNIFIED_TRADING").contains(accountType)) {
+            throw new BizException("NOT_TRADING_ACCOUNT", "账户不是交易账户: " + accountType);
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("accountId", accountId);
+        result.put("accountNo", account.get("account_no"));
+        result.put("accountType", accountType);
+        result.put("holderType", account.get("holder_type"));
+        result.put("holderId", account.get("holder_id"));
+        result.put("balances", balances(accountId));
+        return result;
+    }
+
     public List<Map<String, Object>> listByHolder(String holderType, long holderId) {
         return jdbc.queryForList(
                 "SELECT a.id, a.account_no, a.holder_type, a.holder_id, a.account_type, a.legal_entity_id, a.status "

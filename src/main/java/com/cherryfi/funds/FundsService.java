@@ -290,6 +290,90 @@ public class FundsService {
         return result;
     }
 
+    /**
+     * 资金账户 → 统一交易账户划转：仅允许同持有人、同法律实体、同资产，
+     * 账户类型必须为 FUNDING → TRADING/UNIFIED_TRADING。
+     */
+    @Transactional
+    public Map<String, Object> fundingToTrading(long fromAccountId, long toAccountId, long assetId,
+                                                BigDecimal amount, String idempotencyKey) {
+        return userAccountTransfer(fromAccountId, toAccountId, assetId, amount, idempotencyKey,
+                "FUNDING_TO_TRADING", java.util.Set.of("FUNDING"),
+                java.util.Set.of("TRADING", "UNIFIED_TRADING"));
+    }
+
+    /**
+     * 统一交易账户 → 资金账户划转（交易账户出金回资金账户）。
+     */
+    @Transactional
+    public Map<String, Object> tradingToFunding(long fromAccountId, long toAccountId, long assetId,
+                                                BigDecimal amount, String idempotencyKey) {
+        return userAccountTransfer(fromAccountId, toAccountId, assetId, amount, idempotencyKey,
+                "TRADING_TO_FUNDING", java.util.Set.of("TRADING", "UNIFIED_TRADING"),
+                java.util.Set.of("FUNDING"));
+    }
+
+    /**
+     * 同一持有人账户间划转：不改变客户总负债，只做 2001 可用资金负债的账户间重分类。
+     */
+    private Map<String, Object> userAccountTransfer(long fromAccountId, long toAccountId, long assetId,
+                                                    BigDecimal amount, String idempotencyKey, String businessType,
+                                                    java.util.Set<String> allowedFromTypes,
+                                                    java.util.Set<String> allowedToTypes) {
+        Map<String, Object> existing = findOperation(idempotencyKey);
+        if (existing != null) {
+            return replayOperation(existing);
+        }
+        Map<String, Object> from = accountService.accountRow(fromAccountId);
+        Map<String, Object> to = accountService.accountRow(toAccountId);
+        if (!String.valueOf(from.get("holder_type")).equals(String.valueOf(to.get("holder_type")))
+                || !String.valueOf(from.get("holder_id")).equals(String.valueOf(to.get("holder_id")))) {
+            throw new BizException("HOLDER_MISMATCH", "只能在同一持有人下的账户之间划转");
+        }
+        if (!String.valueOf(from.get("entity_code")).equals(String.valueOf(to.get("entity_code")))) {
+            throw new BizException("TRANSFER_ENTITY_MISMATCH", "跨法律实体划转不允许直接执行");
+        }
+        if (!allowedFromTypes.contains(String.valueOf(from.get("account_type")))) {
+            throw new BizException("ACCOUNT_TYPE_INVALID", "转出账户类型不支持: " + from.get("account_type"));
+        }
+        if (!allowedToTypes.contains(String.valueOf(to.get("account_type")))) {
+            throw new BizException("ACCOUNT_TYPE_INVALID", "转入账户类型不支持: " + to.get("account_type"));
+        }
+        accountService.requireActiveAccount(fromAccountId);
+        accountService.requireActiveAccount(toAccountId);
+        accountService.requireAssetOpen(fromAccountId, assetId);
+        accountService.requireAssetOpen(toAccountId, assetId);
+
+        String businessNo = IdGen.no("TRF");
+        String opNo = createOperation(idempotencyKey, businessType, businessNo, "TRANSFER",
+                fromAccountId, assetId, amount);
+        int fromRows = jdbc.update("UPDATE account_balance SET total_balance = total_balance - ?, "
+                        + "available_balance = available_balance - ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ? AND available_balance >= ?",
+                amount, amount, fromAccountId, assetId, amount);
+        if (fromRows == 0) {
+            throw new BizException("INSUFFICIENT_FUNDS", "转出账户可用余额不足");
+        }
+        jdbc.update("UPDATE account_balance SET total_balance = total_balance + ?, "
+                        + "available_balance = available_balance + ?, version = version + 1, updated_at = NOW(3) "
+                        + "WHERE account_id = ? AND asset_id = ?", amount, amount, toAccountId, assetId);
+        AssetInfo asset = asset(assetId);
+        String entity = String.valueOf(from.get("entity_code"));
+        ensureUserAccounts(fromAccountId, assetId, entity, asset);
+        ensureUserAccounts(toAccountId, assetId, entity, asset);
+        ledgerService.post(new PostCommand(businessType, businessNo, "POST", idempotencyKey + "-LEDGER",
+                "TRANSFER", entity, asset.code, "资金账户/交易账户划转 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(userAvailable(fromAccountId, assetId), asset.code, asset.network, "DEBIT",
+                                amount, "转出方可用资金负债"),
+                        new EntryLine(userAvailable(toAccountId, assetId), asset.code, asset.network, "CREDIT",
+                                amount, "转入方可用资金负债"))));
+        completeOperation(opNo);
+        Map<String, Object> result = operationResult(opNo);
+        result.put("businessNo", businessNo);
+        return result;
+    }
+
     public List<Map<String, Object>> operations(String businessType, String businessNo) {
         return jdbc.queryForList("SELECT operation_no, operation_type, account_id, asset_id, amount, status, "
                 + "created_at FROM funds_operation WHERE business_type = ? AND business_no = ? ORDER BY id",
