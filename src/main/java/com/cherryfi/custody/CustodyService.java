@@ -13,18 +13,21 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 /**
- * Custody 服务：链上充值 Mock 接入。
+ * Custody 服务：链上充值与提币 Mock。
  *
- * <p>演示环境不连接区块链节点，由本服务模拟“链上监听器已发现并达到确认数”的事件：</p>
- * <ol>
- *   <li>按 {@code (chain_id, tx_hash, event_index)} 幂等写入链上交易与标准化事件；</li>
- *   <li>生成 {@code deposit_order} 充值订单；</li>
- *   <li>通过 Funds 入账（借方为链上钱包资产 1002），并在同一事务内写复式分录；</li>
- *   <li>写入 {@code external_transaction} 外部流水，供 Treasury/Reconciliation 使用。</li>
- * </ol>
+ * <p>演示环境不连接区块链节点、不接签名服务，由本服务模拟链上事件的完整生命周期：</p>
+ * <ul>
+ *   <li><b>充值</b>：按 {@code (chain_id, tx_hash, event_index)} 幂等写入链上交易/事件与充值单，
+ *       通过 Funds 入账（借方 1002 链上钱包资产），并写外部流水；</li>
+ *   <li><b>提币</b>：创建提币单并冻结 {@code amount + fee_amount}，模拟广播写入 {@code tx_hash}，
+ *       确认时扣减冻结并贷记 1002，失败时释放冻结。</li>
+ * </ul>
+ * <p>所有资金变更仍统一经 FundsService，在同一 MySQL 事务内完成余额、分录与外部流水。</p>
  */
 @Service
 public class CustodyService {
+
+    private static final int MOCK_CONFIRMATIONS = 12;
 
     private final JdbcTemplate jdbc;
     private final AccountService accountService;
@@ -36,33 +39,23 @@ public class CustodyService {
         this.fundsService = fundsService;
     }
 
+    // ------------------------------------------------------------------
+    // 链上充值
+    // ------------------------------------------------------------------
+
     /**
      * 模拟一笔已确认的链上充值。
      *
-     * @param chainId     链 ID，必须与资产网络一致，如 ETHEREUM / BITCOIN / TRON / SOLANA
-     * @param txHash      链上交易哈希
-     * @param eventIndex  交易内事件序号，与 txHash 共同构成幂等键
+     * @param chainId    链 ID，必须与资产网络一致，如 ETHEREUM / BITCOIN / TRON / SOLANA
+     * @param txHash     链上交易哈希
+     * @param eventIndex 交易内事件序号，与 txHash 共同构成幂等键
      */
     @Transactional
     public Map<String, Object> simulateDeposit(long accountId, long assetId, BigDecimal amount, String chainId,
                                                String txHash, int eventIndex, Long blockNumber,
                                                String fromAddress, String toAddress) {
-        Map<String, Object> asset = accountService.asset(assetId);
+        Map<String, Object> asset = requireChainAccount(accountId, assetId, chainId);
         String currency = String.valueOf(asset.get("asset_code"));
-        String network = String.valueOf(asset.get("network"));
-        if (!"CRYPTO".equals(String.valueOf(asset.get("asset_type")))) {
-            throw new BizException("CHAIN_ASSET_REQUIRED", "链上充值仅支持数字资产: " + currency);
-        }
-        if (!network.equals(chainId)) {
-            throw new BizException("CHAIN_MISMATCH",
-                    "资产 " + currency + " 属于网络 " + network + "，与请求的 " + chainId + " 不一致");
-        }
-        Map<String, Object> account = accountService.accountRow(accountId);
-        if (!"USER".equals(String.valueOf(account.get("holder_type")))) {
-            throw new BizException("INVALID_ACCOUNT_HOLDER", "链上充值只能入账到用户账户");
-        }
-        accountService.requireActiveAccount(accountId);
-        accountService.requireAssetOpen(accountId, assetId);
 
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT * FROM deposit_order WHERE chain_id = ? AND tx_hash = ? AND event_index = ?",
@@ -70,10 +63,11 @@ public class CustodyService {
         if (!existing.isEmpty()) {
             Map<String, Object> result = new LinkedHashMap<>(existing.get(0));
             result.put("idempotent", true);
-            result.put("ledgerTransactionNo", ledgerNoOf(String.valueOf(result.get("deposit_no"))));
+            result.put("ledgerTransactionNo", ledgerNoOf("CHAIN_DEPOSIT", String.valueOf(result.get("deposit_no"))));
             return result;
         }
 
+        Map<String, Object> account = accountService.accountRow(accountId);
         long userId = ((Number) account.get("holder_id")).longValue();
         String depositNo = IdGen.no("CHD");
         String to = toAddress == null || toAddress.isBlank() ? "MOCK-DEPOSIT-" + accountId : toAddress;
@@ -81,16 +75,16 @@ public class CustodyService {
 
         jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
                         + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 12, 'CONFIRMED', NOW(3), NOW(3))",
-                chainId, txHash, eventIndex, blockNumber, fromAddress, to, assetId, amount);
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 'CONFIRMED', NOW(3), NOW(3))",
+                chainId, txHash, eventIndex, blockNumber, fromAddress, to, assetId, amount, MOCK_CONFIRMATIONS);
         jdbc.update("INSERT INTO blockchain_event (chain_id, tx_hash, event_index, event_type, asset_id, "
                         + "from_address, to_address, amount, block_number, confirmation_status, created_at) "
                         + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3))",
                 chainId, txHash, eventIndex, eventType, assetId, fromAddress, to, amount, blockNumber);
         jdbc.update("INSERT INTO deposit_order (deposit_no, user_id, account_id, asset_id, wallet_address_id, "
                         + "chain_id, tx_hash, event_index, amount, confirmation_count, status, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, 12, 'CREDITED', NOW(3), NOW(3))",
-                depositNo, userId, accountId, assetId, chainId, txHash, eventIndex, amount);
+                        + "VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'CREDITED', NOW(3), NOW(3))",
+                depositNo, userId, accountId, assetId, chainId, txHash, eventIndex, amount, MOCK_CONFIRMATIONS);
 
         // 链上资产入账：借 1002 链上钱包资产，贷用户可用资金负债 2001
         fundsService.credit(accountId, assetId, amount, "CHAIN_DEPOSIT", depositNo,
@@ -103,7 +97,7 @@ public class CustodyService {
 
         Map<String, Object> result = deposit(depositNo);
         result.put("idempotent", false);
-        result.put("ledgerTransactionNo", ledgerNoOf(depositNo));
+        result.put("ledgerTransactionNo", ledgerNoOf("CHAIN_DEPOSIT", depositNo));
         return result;
     }
 
@@ -124,10 +118,178 @@ public class CustodyService {
                         + "WHERE d.account_id = ? ORDER BY d.id DESC LIMIT 100", accountId);
     }
 
-    private String ledgerNoOf(String depositNo) {
+    // ------------------------------------------------------------------
+    // 链上提币
+    // ------------------------------------------------------------------
+
+    /**
+     * 创建链上提币单：冻结 {@code amount + feeAmount}，等待模拟广播。
+     *
+     * <p>幂等键落在冻结操作的 {@code funds_operation.idempotency_key} 上，重复请求返回同一提币单。</p>
+     */
+    @Transactional
+    public Map<String, Object> createWithdrawal(long accountId, long assetId, BigDecimal amount, BigDecimal feeAmount,
+                                                String chainId, String toAddress, String idempotencyKey) {
+        Map<String, Object> asset = requireChainAccount(accountId, assetId, chainId);
+        String holdKey = "CHAIN-WD-HOLD:" + idempotencyKey;
+        List<Map<String, Object>> existingOps = jdbc.queryForList(
+                "SELECT business_no FROM funds_operation WHERE idempotency_key = ?", holdKey);
+        if (!existingOps.isEmpty()) {
+            Map<String, Object> result = withdrawal(String.valueOf(existingOps.get(0).get("business_no")));
+            result.put("idempotent", true);
+            return result;
+        }
+
+        Map<String, Object> account = accountService.accountRow(accountId);
+        long userId = ((Number) account.get("holder_id")).longValue();
+        String withdrawalNo = IdGen.no("CWD");
+        BigDecimal total = amount.add(feeAmount);
+        Map<String, Object> hold = fundsService.hold(accountId, assetId, "CHAIN_WITHDRAWAL", withdrawalNo,
+                total, holdKey);
+        jdbc.update("INSERT INTO withdrawal_order (withdrawal_no, user_id, account_id, asset_id, chain_id, "
+                        + "to_address, amount, fee_amount, hold_no, status, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'FROZEN', NOW(3), NOW(3))",
+                withdrawalNo, userId, accountId, assetId, chainId, toAddress, amount, feeAmount,
+                hold.get("holdNo"));
+
+        Map<String, Object> result = withdrawal(withdrawalNo);
+        result.put("assetCode", asset.get("asset_code"));
+        result.put("idempotent", false);
+        return result;
+    }
+
+    /**
+     * 模拟签名与广播：写入 tx_hash，状态 FROZEN → BROADCASTED。
+     */
+    @Transactional
+    public Map<String, Object> broadcast(String withdrawalNo, String txHash) {
+        Map<String, Object> order = withdrawal(withdrawalNo);
+        String status = String.valueOf(order.get("status"));
+        if (List.of("BROADCASTED", "CONFIRMED").contains(status)) {
+            if (!txHash.equals(order.get("tx_hash"))) {
+                throw new BizException("WITHDRAWAL_TX_CONFLICT", "提币单已绑定其他链上交易: " + order.get("tx_hash"));
+            }
+            order.put("idempotent", true);
+            return order;
+        }
+        if (!"FROZEN".equals(status)) {
+            throw new BizException("WITHDRAWAL_STATUS_INVALID", "当前状态不可广播: " + status);
+        }
+        int rows = jdbc.update("UPDATE withdrawal_order SET tx_hash = ?, signing_request_id = ?, "
+                + "status = 'BROADCASTED', updated_at = NOW(3) WHERE withdrawal_no = ? AND status = 'FROZEN'",
+                txHash, "SIGN-" + withdrawalNo, withdrawalNo);
+        if (rows == 0) {
+            throw new BizException("WITHDRAWAL_STATUS_CONFLICT", "提币单状态已被并发修改");
+        }
+        return withdrawal(withdrawalNo);
+    }
+
+    /**
+     * 模拟链上确认：消耗冻结资金，贷记 1002 链上钱包资产（含网络手续费），写链上交易与外部流水。
+     */
+    @Transactional
+    public Map<String, Object> confirmWithdrawal(String withdrawalNo) {
+        Map<String, Object> order = withdrawal(withdrawalNo);
+        if ("CONFIRMED".equals(order.get("status"))) {
+            order.put("idempotent", true);
+            return order;
+        }
+        if (!"BROADCASTED".equals(order.get("status"))) {
+            throw new BizException("WITHDRAWAL_STATUS_INVALID", "只有已广播的提币单可以确认: " + order.get("status"));
+        }
+        long assetId = ((Number) order.get("asset_id")).longValue();
+        String chainId = String.valueOf(order.get("chain_id"));
+        String txHash = String.valueOf(order.get("tx_hash"));
+        BigDecimal amount = new BigDecimal(String.valueOf(order.get("amount")));
+        BigDecimal fee = new BigDecimal(String.valueOf(order.get("fee_amount")));
+        BigDecimal total = amount.add(fee);
+        String currency = String.valueOf(order.get("asset_code"));
+
+        fundsService.commit(String.valueOf(order.get("hold_no")), total, "CHAIN-WD-COMMIT:" + withdrawalNo, "1002");
+
+        jdbc.update("INSERT INTO blockchain_transaction (chain_id, tx_hash, event_index, block_number, from_address, "
+                        + "to_address, asset_id, amount, fee_amount, confirmation_count, status, created_at, updated_at) "
+                        + "VALUES (?, ?, 0, NULL, ?, ?, ?, ?, ?, ?, 'CONFIRMED', NOW(3), NOW(3))",
+                chainId, txHash, "MOCK-HOT-WALLET-" + chainId, order.get("to_address"), assetId, amount, fee,
+                MOCK_CONFIRMATIONS);
+        jdbc.update("INSERT INTO external_transaction (institution_code, external_transaction_id, transaction_type, "
+                        + "direction, currency, amount, fee_amount, payment_reference, transaction_time, reconcile_status, "
+                        + "created_at) VALUES (?, ?, 'CHAIN_WITHDRAWAL', 'DEBIT', ?, ?, ?, ?, NOW(3), 'MATCHED', NOW(3))",
+                "CHAIN_" + chainId, chainId + ":" + txHash + ":0", currency, amount, fee, withdrawalNo);
+        jdbc.update("UPDATE withdrawal_order SET status = 'CONFIRMED', updated_at = NOW(3) "
+                + "WHERE withdrawal_no = ? AND status = 'BROADCASTED'", withdrawalNo);
+        return withdrawal(withdrawalNo);
+    }
+
+    /**
+     * 模拟链上失败：释放全部冻结，状态置为 FAILED。
+     */
+    @Transactional
+    public Map<String, Object> failWithdrawal(String withdrawalNo) {
+        Map<String, Object> order = withdrawal(withdrawalNo);
+        if ("FAILED".equals(order.get("status"))) {
+            order.put("idempotent", true);
+            return order;
+        }
+        if (!List.of("FROZEN", "BROADCASTED").contains(String.valueOf(order.get("status")))) {
+            throw new BizException("WITHDRAWAL_STATUS_INVALID", "当前状态不可标记失败: " + order.get("status"));
+        }
+        BigDecimal total = new BigDecimal(String.valueOf(order.get("amount")))
+                .add(new BigDecimal(String.valueOf(order.get("fee_amount"))));
+        fundsService.release(String.valueOf(order.get("hold_no")), total, "CHAIN-WD-RELEASE:" + withdrawalNo);
+        jdbc.update("UPDATE withdrawal_order SET status = 'FAILED', updated_at = NOW(3) WHERE withdrawal_no = ?",
+                withdrawalNo);
+        return withdrawal(withdrawalNo);
+    }
+
+    public Map<String, Object> withdrawal(String withdrawalNo) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT w.*, am.asset_code, am.network FROM withdrawal_order w JOIN asset_master am ON am.id = w.asset_id "
+                        + "WHERE w.withdrawal_no = ?", withdrawalNo);
+        if (rows.isEmpty()) {
+            throw new BizException("WITHDRAWAL_NOT_FOUND", "提币订单不存在: " + withdrawalNo);
+        }
+        return new LinkedHashMap<>(rows.get(0));
+    }
+
+    public List<Map<String, Object>> withdrawals(long accountId) {
+        return jdbc.queryForList(
+                "SELECT w.withdrawal_no, w.chain_id, w.to_address, w.amount, w.fee_amount, w.tx_hash, w.status, "
+                        + "am.asset_code, w.created_at FROM withdrawal_order w JOIN asset_master am ON am.id = w.asset_id "
+                        + "WHERE w.account_id = ? ORDER BY w.id DESC LIMIT 100", accountId);
+    }
+
+    // ------------------------------------------------------------------
+    // 内部方法
+    // ------------------------------------------------------------------
+
+    /**
+     * 校验链上账户上下文：资产为 CRYPTO、链与资产网络一致、用户账户且已开通该资产。
+     */
+    private Map<String, Object> requireChainAccount(long accountId, long assetId, String chainId) {
+        Map<String, Object> asset = accountService.asset(assetId);
+        String currency = String.valueOf(asset.get("asset_code"));
+        String network = String.valueOf(asset.get("network"));
+        if (!"CRYPTO".equals(String.valueOf(asset.get("asset_type")))) {
+            throw new BizException("CHAIN_ASSET_REQUIRED", "链上业务仅支持数字资产: " + currency);
+        }
+        if (!network.equals(chainId)) {
+            throw new BizException("CHAIN_MISMATCH",
+                    "资产 " + currency + " 属于网络 " + network + "，与请求的 " + chainId + " 不一致");
+        }
+        Map<String, Object> account = accountService.accountRow(accountId);
+        if (!"USER".equals(String.valueOf(account.get("holder_type")))) {
+            throw new BizException("INVALID_ACCOUNT_HOLDER", "链上业务只能操作用户账户");
+        }
+        accountService.requireActiveAccount(accountId);
+        accountService.requireAssetOpen(accountId, assetId);
+        return asset;
+    }
+
+    private String ledgerNoOf(String businessType, String businessNo) {
         List<String> rows = jdbc.queryForList(
-                "SELECT transaction_no FROM ledger_transaction WHERE business_no = ? AND business_type = 'CHAIN_DEPOSIT' "
-                        + "ORDER BY id DESC LIMIT 1", String.class, depositNo);
+                "SELECT transaction_no FROM ledger_transaction WHERE business_no = ? AND business_type = ? "
+                        + "ORDER BY id DESC LIMIT 1", String.class, businessNo, businessType);
         return rows.isEmpty() ? null : rows.get(0);
     }
 

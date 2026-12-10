@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # =====================================================================
 # 核心资金链路端到端验证
-# 覆盖：法币入金 -> 链上充值 Mock -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放
-#       -> 内部转账 -> 出金成功/失败 -> 卡授权/清算/退款 -> 对账差异
+# 覆盖：法币入金 -> 链上充值 Mock -> 链上提币 Mock -> 冻结 -> 部分扣款 -> 释放
+#       -> 幂等重放 -> 内部转账 -> 出金成功/失败 -> 卡授权/清算/退款 -> 对账差异
 # 依赖：应用已启动（默认 http://localhost:8080），curl、python3
 # =====================================================================
 set -uo pipefail
@@ -99,6 +99,29 @@ CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/payments/
 assert_eq "未开通资产入金被拒绝(HTTP)" "$CODE" "400"
 assert_eq "未开通资产错误码" "$(cat "$TMP_BODY" | jget code)" "ASSET_NOT_OPEN"
 rm -f "$TMP_BODY"
+
+echo "== 2c. 链上提币 Mock（USDC-ERC20）=="
+CWD_BODY="{\"accountId\":$ACC_C,\"assetId\":8,\"amount\":\"40\",\"feeAmount\":\"0.5\",\"chainId\":\"ETHEREUM\",\"toAddress\":\"0xto9999\",\"idempotencyKey\":\"VERIFY-CWD-$RUN\"}"
+CWD="$(http POST /custody/withdrawals "$CWD_BODY")"
+CWD_NO="$(echo "$CWD" | jget withdrawal_no)"
+assert_eq "提币单状态" "$(echo "$CWD" | jget status)" "FROZEN"
+assert_eq "提币后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "40.5"
+assert_eq "提币后可用余额" "$(bal "$ACC_C" 8 available_balance)" "210"
+assert_eq "广播后状态" "$(http POST "/custody/withdrawals/$CWD_NO/broadcast" "{\"txHash\":\"0xwd$RUN\"}" | jget status)" "BROADCASTED"
+assert_eq "确认后状态" "$(http POST "/custody/withdrawals/$CWD_NO/confirm" | jget status)" "CONFIRMED"
+assert_eq "确认后总余额" "$(bal "$ACC_C" 8 total_balance)" "210"
+assert_eq "确认后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "0"
+
+REPLAY_WD="$(http POST /custody/withdrawals "$CWD_BODY")"
+assert_eq "重复提币返回同一单号" "$(echo "$REPLAY_WD" | jget withdrawal_no)" "$CWD_NO"
+assert_eq "重复提币不重复冻结" "$(bal "$ACC_C" 8 frozen_balance)" "0"
+
+CWD2="$(http POST /custody/withdrawals "{\"accountId\":$ACC_C,\"assetId\":8,\"amount\":\"10\",\"chainId\":\"ETHEREUM\",\"toAddress\":\"0xto8888\",\"idempotencyKey\":\"VERIFY-CWD-FAIL-$RUN\"}")"
+CWD2_NO="$(echo "$CWD2" | jget withdrawal_no)"
+http POST "/custody/withdrawals/$CWD2_NO/broadcast" "{\"txHash\":\"0xwdfail$RUN\"}" >/dev/null
+assert_eq "提币失败状态" "$(http POST "/custody/withdrawals/$CWD2_NO/fail" | jget status)" "FAILED"
+assert_eq "提币失败后冻结额" "$(bal "$ACC_C" 8 frozen_balance)" "0"
+assert_eq "提币失败后总余额" "$(bal "$ACC_C" 8 total_balance)" "210"
 
 echo "== 3. 冻结 200 -> 部分扣款 95 -> 释放 105 =="
 HOLD="$(http POST /funds/holds "{\"accountId\":$ACC_A,\"assetId\":1,\"businessType\":\"VERIFY_HOLD\",\"businessNo\":\"VH-$RUN\",\"amount\":\"200\",\"idempotencyKey\":\"VERIFY-HOLD-$RUN\"}")"

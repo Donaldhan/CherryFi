@@ -7,7 +7,7 @@
 - Payment Core（入金、出金、回调、退款）
 - Card Issuing（授权、清算、退款、撤销）
 - Treasury & Reconciliation（资金头寸、结算、外部流水、多维对账）
-- Custody（链上充值 Mock：链上事件 → 充值单 → 1002 入账 → 外部流水）
+- Custody（链上充值/提币 Mock：链上事件 → 充值单/提币单 → 1002 记账 → 外部流水）
 
 Exchange、Identity 中的 KYC/KYB 在本期作为**预留表结构与接口**；Custody 的链上监听、签名、归集不连接真实节点，由 `/custody/deposits/mock` 模拟。银行、卡组织、Processor 同样以 Mock 适配器代替。
 
@@ -79,7 +79,7 @@ scripts/
 | Card Issuing | 卡产品、卡账户、授权、清算、退款、拒付 | `card_*` | 否，通过 Funds |
 | Treasury | 平台实际资金账户、头寸、结算、外部流水 | `treasury_*`、`settlement_order`、`external_*` | 维护平台资金视图 |
 | Reconciliation | 业务、账务、账户、外部多维对账与差异 | `reconciliation_*` | 否，只发现差异 |
-| Custody | 链上事件、充值单、链上充值入账（Mock） | `wallet*`、`blockchain_*`、`deposit_order` | 否，通过 Funds |
+| Custody | 链上事件、充值单、提币单、充提记账（Mock） | `wallet*`、`blockchain_*`、`deposit_order`、`withdrawal_order` | 否，通过 Funds |
 | Exchange（预留） | 报价、兑换、成交、流动性 | `exchange_*`、`liquidity_provider` | 预留 |
 
 **核心边界**：Account ≠ Ledger，Ledger ≠ Treasury，Payment ≠ Clearing，Card ≠ Account。任何业务模块都不得绕过 Funds 直接修改用户余额。
@@ -179,7 +179,7 @@ Ledger 用户总负债 = 可用资金负债 + 冻结资金负债
 | `blockchain_transaction` | 链上原始交易，`(chain_id, tx_hash, event_index)` 唯一 |
 | `blockchain_event` | 标准化事件，与上表同键，`event_type` 区分原生/Token 转账 |
 | `deposit_order` | 充值订单，状态 `DETECTED → CONFIRMING → CONFIRMED → CREDITED` |
-| `withdrawal_order` | 链上提现订单（表结构保留，接口未实现） |
+| `withdrawal_order` | 提币订单，状态 `FROZEN → BROADCASTED → CONFIRMED / FAILED` |
 
 一次 Mock 链上充值的处理顺序：
 
@@ -193,7 +193,27 @@ POST /custody/deposits/mock
   6. 同一事务提交；重复 tx_hash + event_index 直接返回原充值单
 ```
 
-因此链上充值与其他入金共用同一套余额与账务模型，对账可直接覆盖。
+链上提币的处理顺序：
+
+```text
+POST /custody/withdrawals
+  1. 校验资产为 CRYPTO、chainId 与 network 一致、账户已开通资产、目标地址非空
+  2. Funds.hold 冻结 amount + fee_amount（幂等键落在 funds_operation）
+  3. withdrawal_order（FROZEN，记录 hold_no）
+
+POST /custody/withdrawals/{no}/broadcast  {"txHash": "0x..."}
+  4. 模拟签名与广播：写入 tx_hash、signing_request_id，状态 BROADCASTED
+
+POST /custody/withdrawals/{no}/confirm
+  5. Funds.commit 消耗冻结（含网络手续费），贷记 1002 链上钱包资产
+  6. 写 blockchain_transaction（出账）与 external_transaction（CHAIN_{chainId}，DEBIT，MATCHED）
+  7. withdrawal_order → CONFIRMED
+
+POST /custody/withdrawals/{no}/fail
+  8. 释放全部冻结，withdrawal_order → FAILED
+```
+
+因此链上充提与其他资金业务共用同一套余额与账务模型，对账可直接覆盖。
 
 ---
 
@@ -270,7 +290,9 @@ WHERE account_id = ? AND asset_id = ?
 - 幂等以 `(chain_id, tx_hash, event_index)` 为准，而不是以 `deposit_no` 为准，重复回调不会重复入账。
 - 入账借方固定为 `1002 链上钱包资产`，与法币入金的 `1101 支付渠道应收` 区分，便于按科目核对链上资产。
 - 资产网络必须与 `asset_master.network` 一致（如 USDC-ERC20 只能走 `ETHEREUM`），防止跨链错记。
-- SQL 不变量额外校验：`deposit_order.amount > 0`、`CREDITED` 充值单必须有对应 `CHAIN_DEPOSIT` 账务交易、每个链上事件必须有原始交易。
+- 提币申请冻结 `amount + fee_amount`，幂等键落在 `funds_operation`，重复请求返回同一提币单且不重复冻结。
+- 提币只有在 `BROADCASTED` 且已写入 `tx_hash` 后才能确认；确认/失败与余额、分录、链上交易、外部流水同一事务提交。
+- SQL 不变量额外校验：充值/提币金额边界、`CREDITED` 充值单与 `CONFIRMED` 提币单必须有账务交易、每个链上事件必须有原始交易、提币生命周期字段完整（`hold_no`、`tx_hash`）。
 
 ---
 
@@ -297,6 +319,9 @@ WHERE account_id = ? AND asset_id = ?
 | POST | `/cards/authorizations`、`.../clearing`、`.../refunds`、`.../reversal` | 授权、清算、退款、撤销 |
 | POST | `/custody/deposits/mock` | 模拟已确认的链上充值（链上事件 + 充值单 + 入账） |
 | GET | `/custody/deposits/{depositNo}`、`/custody/deposits?accountId=` | 链上充值单详情、账户充值记录 |
+| POST | `/custody/withdrawals` | 创建链上提币单（冻结 amount + fee） |
+| POST | `/custody/withdrawals/{no}/broadcast`、`/confirm`、`/fail` | 模拟广播、确认、失败 |
+| GET | `/custody/withdrawals/{no}`、`/custody/withdrawals?accountId=` | 链上提币单详情、账户提币记录 |
 | GET | `/treasury/accounts`、`/treasury/settlements`、`/treasury/external-transactions` | 资金账户、结算、外部流水 |
 | POST | `/reconciliation/tasks`、`/tasks/{taskNo}/run` | 创建并执行对账 |
 
@@ -348,10 +373,11 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 
 - 法币入金确认、冻结、部分扣款、释放、幂等重放、超释放拒绝；
 - 链上充值 Mock：`1002` 入账、账务过账、重复链上事件幂等、未开通资产被拒绝；
+- 链上提币 Mock：冻结含手续费、广播、确认扣款、重复请求幂等、失败释放冻结；
 - 内部转账、出金成功/失败、卡授权/清算/退款；
 - 全量对账差异数为 0；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 14 项不变量全部为 0。
+- SQL 层 17 项不变量全部为 0。
 
 链上充值示例：
 
@@ -364,6 +390,21 @@ curl -sS -X POST http://localhost:8080/api/v1/custody/deposits/mock \
 ```
 
 `assetId=8` 为 USDC-ERC20；账户创建时须在 `assetIds` 中包含该资产。
+
+链上提币示例：
+
+```bash
+# 1. 创建提币单：冻结 40 + 0.5 网络手续费
+curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals \
+  -H 'Content-Type: application/json' \
+  -d '{"accountId":1,"assetId":8,"amount":"40","feeAmount":"0.5",
+       "chainId":"ETHEREUM","toAddress":"0xto","idempotencyKey":"wd-001"}'
+# 2. 模拟签名并广播
+curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals/{withdrawalNo}/broadcast \
+  -H 'Content-Type: application/json' -d '{"txHash":"0xdef456"}'
+# 3. 模拟链上确认（失败时改为 /fail）
+curl -sS -X POST http://localhost:8080/api/v1/custody/withdrawals/{withdrawalNo}/confirm
+```
 
 ---
 
@@ -384,7 +425,7 @@ curl -sS -X POST http://localhost:8080/api/v1/custody/deposits/mock \
 本期明确不包含：
 
 - 真实银行、卡组织、Processor、区块链节点、MPC/HSM、KMS 对接：银行/卡/链均以 Mock 适配器代替，链上充值通过 `/custody/deposits/mock` 模拟已确认事件。
-- 链上地址分配、节点监听、重组回滚、提现签名与归集：`wallet*`、`withdrawal_order` 仅保留表结构。
+- 链上提币的签名、广播、确认以 `/custody/withdrawals/*` 模拟；真实节点监听、地址分配、归集与重组回滚未实现，`wallet*` 仅保留表结构。
 - 真实 Kafka 集群（Outbox 表 + 日志发布器，接口保持可替换）。
 - 完整 KYC/KYB/AML/制裁筛查流程。
 - Exchange 的报价、成交、做市商对接。
@@ -395,5 +436,5 @@ curl -sS -X POST http://localhost:8080/api/v1/custody/deposits/mock \
 2. 按领域拆分数据库时，将 Account/Funds/Ledger 的本地事务改为可恢复的跨服务状态机。
 3. 接入真实渠道 Adapter 与统一错误码映射。
 4. 以真实的节点监听器替换 `/custody/deposits/mock`：沿用 `chain_id + tx_hash + event_index` 幂等键，补充确认数策略与 REORG 回滚。
-5. 补齐链上提现状态机（`CREATED → FROZEN → SIGNING → BROADCASTED → CONFIRMED`）与签名服务。
+5. 接入真实签名服务与节点广播，在现有 `FROZEN → BROADCASTED → CONFIRMED/FAILED` 上补充 `APPROVING/SIGNING` 审批与 REORG 回滚。
 6. 增加账期关账、批量过账、余额影子表重建与差异工单审批。
