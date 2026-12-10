@@ -462,8 +462,23 @@ MYSQL_PASSWORD=root
 ### 6.3 一键验证
 
 ```bash
+# Docker（默认 auto：检测到 mysql 容器在运行则用 docker）
+bash scripts/run-all.sh
+
+# 本机 MySQL（示例：5.7 监听 3307、root 无密码）
+DB_MODE=local \
+MYSQL_URL='jdbc:mysql://127.0.0.1:3307/cherryfi?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false' \
+MYSQL_USER=root MYSQL_PASSWORD= \
 bash scripts/run-all.sh
 ```
+
+`DB_MODE` 取值：
+
+- `auto`（默认）：`docker compose ps` 中存在运行中的 `mysql` 容器则用 Docker，否则用本机 MySQL；
+- `docker`：启动 compose MySQL 并等待容器健康；
+- `local`：不启动容器，直接探活 `MYSQL_URL` 指向的本机实例，自动 `CREATE DATABASE IF NOT EXISTS cherryfi`，端口被占用时拒绝启动。
+
+本机场景可用 `MYSQL_BIN` 指定客户端路径（如 `/opt/homebrew/opt/mysql@5.7/bin/mysql`），用 `APP_PORT` 覆盖应用端口（默认 8080）。SQL 不变量校验会同时检查执行退出码与 37 项检查的完整性，任何一项不满足都会判定验证失败。
 
 或分别执行：
 
