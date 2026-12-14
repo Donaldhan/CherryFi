@@ -8,6 +8,7 @@
 ## 法币入金
 创建法币/数字资产入金订单：/payments/deposits
 确认入金：/payments/{paymentNo}/confirm，实际业务与入账一致；
+com.cherryfi.funds.FundsService.credit
 
 [法币入金](./法币入金.md)
 
@@ -20,15 +21,26 @@
 
 [//]: # (TODO)
 
+
 ## 模拟入金
 入账：/funds/credits   
 [入账链路](./入账链路.md)  
 
 
 ## 内部转账
+[资金交易与内部账户转账](./资金交易与内部账户转账.md)   
+com.cherryfi.funds.FundsController.transfer
 
-[//]: # (TODO)
+资金账户 → 统一交易账户划转：仅允许同持有人、同法律实体、同资产，
+账户类型必须为 FUNDING → TRADING/UNIFIED_TRADING。
+com.cherryfi.funds.FundsController.fundingToTrading
 
+统一交易账户 → 资金账户划转（交易账户出金回资金账户）
+com.cherryfi.funds.FundsController.tradingToFunding
+
+[内部转账](./内部转账.md)
+
+[账户fund和trading之前的转账](./账户fund和trading之前的转账.md)
 
 
 # 冻结
@@ -49,17 +61,56 @@ com.cherryfi.funds.FundsController.release
 
 # 出金
 
+## 法币出金
+
+[法币出金](./法币出金.md)
+创建出金订单，冻结资金
+/payments/withdrawals
+com.cherryfi.funds.FundsService.hold
+
+模拟渠道最终结果。success=true 消耗冻结并记账；false 释放冻结。
+com.cherryfi.payment.PaymentController.settle
+
+订单成功，扣减冻结资金
+com.cherryfi.funds.FundsService.commit
+
+订单失败，释放冻结资金
+com.cherryfi.funds.FundsService.release
+
+
+
+## 链上提币
+[链上提币](./链上提币)
+
+创建链上提币单（冻结 amount + fee；可选 gasAssetId/gasFeeAmount）
+/custody/withdrawals
+
+
+模拟广播、确认、失败
+/custody/withdrawals/{no}/broadcast、/confirm、/fail
+
+
+
+com.cherryfi.funds.FundsService.commitWithFee
 
 
 # 二维码支付
 
+[//]: # (TODO)
 
 
 # 退款
 
+[入金退款](./入金退款.md)
+
+入金退款：扣减用户可用余额，累计退款金额不得超过原支付金额
+com.cherryfi.payment.PaymentController.refund
+com.cherryfi.payment.PaymentService.refund
+com.cherryfi.funds.FundsService.debit
 
 # 发卡
 
+[//]: # (TODO)
 
 
 
