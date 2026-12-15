@@ -3,6 +3,9 @@ package com.cherryfi.card;
 import com.cherryfi.common.constant.DefaultValue;
 
 import com.cherryfi.common.Req;
+import java.math.BigDecimal;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -58,9 +61,26 @@ public class CardController {
         Object transactionCurrency = body.get("transactionCurrency");
         return cardService.clearing(authorizationNo, Req.str(body, "processorCode"),
                 Req.str(body, "processorClearingId"), Req.dec(body, "amount"),
-                transactionAmount == null ? null : new java.math.BigDecimal(String.valueOf(transactionAmount)),
+                transactionAmount == null ? null : new BigDecimal(String.valueOf(transactionAmount)),
                 transactionCurrency == null ? null : String.valueOf(transactionCurrency),
+                feeRequests(body.get("fees")),
                 releaseRemaining);
+    }
+
+    /**
+     * 解析清算费用明细：[{"type":"CARDHOLDER_FEE","amount":"1"}]。
+     */
+    private List<CardService.CardFeeRequest> feeRequests(Object raw) {
+        if (!(raw instanceof List<?> list)) {
+            return List.of();
+        }
+        List<CardService.CardFeeRequest> fees = new ArrayList<>();
+        for (Object item : list) {
+            Map<?, ?> fee = (Map<?, ?>) item;
+            fees.add(new CardService.CardFeeRequest(String.valueOf(fee.get("type")),
+                    new BigDecimal(String.valueOf(fee.get("amount")))));
+        }
+        return fees;
     }
 
     @PostMapping("/authorizations/{authorizationNo}/refunds")

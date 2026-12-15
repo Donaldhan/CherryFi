@@ -143,7 +143,48 @@ com.cherryfi.card.CardService.createCardAccount
 com.cherryfi.card.CardController.createCard
 
 
-## 授权、清算、退款、撤销
+## 授权
+
+卡授权不是扣款，而是通过资金冻结机制，为后续可能发生的清算预留资金；账本上体现为用户可用负债向用户冻结负债的重分类
+
+com.cherryfi.card.CardController.authorize
+com.cherryfi.funds.FundsService.hold
+
+[卡授权](./卡授权.md)
+
+# 撤销授权
+
+授权撤销：释放全部剩余冻结
+[卡取消授权](./卡取消授权.md)   
+com.cherryfi.card.CardController.reversal
+com.cherryfi.funds.FundsService.release
+
+
+# 清算
+
+
+[卡清算](./卡清算.md)  
+
+清算：消耗冻结资金，可按需释放剩余冻结金额；交易币种与账单币种不一致时按汇率折算
+com.cherryfi.card.CardController.clearing
+com.cherryfi.card.CardService.clearing(java.lang.String, java.lang.String, java.lang.String, java.math.BigDecimal, boolean)
+
+com.cherryfi.funds.FundsService.commit
+com.cherryfi.funds.FundsService.release
+
+
+
+# 退款
+
+卡退款：向用户可用余额回补资金，累计退款不得超过已清算金额。
+
+
+
+
+# 结算
+
+
+
 
 [//]: # (TODO)
 /cards/authorizations、.../clearing、.../refunds、.../reversal	

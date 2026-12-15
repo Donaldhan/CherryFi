@@ -3,8 +3,10 @@ package com.cherryfi.card;
 import com.cherryfi.common.BizException;
 import com.cherryfi.common.IdGen;
 import com.cherryfi.common.constant.BusinessType;
+import com.cherryfi.common.constant.CardFeeType;
 import com.cherryfi.common.constant.DisputeStatus;
 import com.cherryfi.common.constant.DisputeType;
+import com.cherryfi.common.constant.EntryType;
 import com.cherryfi.common.constant.ErrorCode;
 import com.cherryfi.common.constant.IdPrefix;
 import com.cherryfi.common.constant.IdempotencyKeyPrefix;
@@ -13,6 +15,7 @@ import com.cherryfi.common.constant.SettlementStatus;
 import com.cherryfi.common.constant.SubjectCode;
 import com.cherryfi.funds.FundsService;
 import java.math.BigDecimal;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,9 +26,10 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 卡结算与争议服务。
  *
- * <p>清算只确认应收应付（借 2003 / 贷 2004），结算完成与卡组织/处理商的实际资金交割
- * （借 2004 / 贷 1001）；卡组织额外费用计入 5003。结算批次按
- * 处理商 + 法律实体 + 币种 + 结算日唯一，清算通过 settlement_batch_id 归属，一笔清算只能进一个批次。</p>
+ * <p>清算确认应收应付与各类费用（借 2003 / 贷 2004、5003、4004、4005、1102）；
+ * 结算只做净额交割：借 2004（本金 + 处理商费用 + 卡组织费用）、贷 1102（交换费应收）、
+ * 贷 1001（净额）。批次按处理商 + 法律实体 + 币种 + 结算日归集，
+ * 清算通过 settlement_batch_id 归属，一笔清算只能进一个批次。</p>
  */
 @Service
 public class CardSettlementService {
@@ -40,53 +44,84 @@ public class CardSettlementService {
 
     /**
      * 按维度归集未结算清算，生成结算批次与明细。
+     *
+     * <p>费用已在清算阶段按经济实质确认，批次只做汇总与净额：
+     * 净额 = 清算本金 + 处理商费用 + 卡组织费用 − 交换费应收。</p>
      */
     @Transactional
     public Map<String, Object> createBatch(String processorCode, String settlementDate, String currency,
-                                           long legalEntityId, BigDecimal schemeFee, String idempotencyKey) {
+                                           long legalEntityId, String idempotencyKey) {
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT * FROM card_settlement_batch WHERE idempotency_key = ?", idempotencyKey);
         if (!existing.isEmpty()) {
             return withIdempotent(existing.get(0));
         }
         List<Map<String, Object>> clearings = jdbc.queryForList(
-                "SELECT cc.clearing_no, cc.amount FROM card_clearing cc "
+                "SELECT cc.clearing_no, cc.amount, COALESCE(f.fee_total, 0) AS item_fee FROM card_clearing cc "
                         + "JOIN card_account ca ON ca.id = cc.card_account_id "
+                        + "LEFT JOIN (SELECT clearing_no, SUM(fee_amount) AS fee_total FROM card_clearing_fee "
+                        + "  WHERE fee_type IN ('PROCESSOR_FEE', 'SCHEME_FEE') GROUP BY clearing_no) f "
+                        + "  ON f.clearing_no = cc.clearing_no "
                         + "WHERE cc.processor_code = ? AND cc.currency = ? AND ca.legal_entity_id = ? "
                         + "AND cc.settlement_batch_id IS NULL",
                 processorCode, currency, legalEntityId);
         if (clearings.isEmpty()) {
             throw new BizException(ErrorCode.CARD_SETTLEMENT_EMPTY, "无可结算的清算记录");
         }
+        Map<String, BigDecimal> feeTotals = feeTotals(processorCode, currency, legalEntityId);
+        BigDecimal processorFee = feeTotals.getOrDefault(CardFeeType.PROCESSOR_FEE.code(), BigDecimal.ZERO);
+        BigDecimal schemeFee = feeTotals.getOrDefault(CardFeeType.SCHEME_FEE.code(), BigDecimal.ZERO);
+        BigDecimal interchange = feeTotals.getOrDefault(CardFeeType.INTERCHANGE.code(), BigDecimal.ZERO);
         BigDecimal gross = BigDecimal.ZERO;
         for (Map<String, Object> row : clearings) {
             gross = gross.add(new BigDecimal(String.valueOf(row.get("amount"))));
         }
-        BigDecimal fee = BigDecimal.ZERO;
-        BigDecimal net = gross.subtract(fee);
-        BigDecimal scheme = schemeFee == null ? BigDecimal.ZERO : schemeFee;
+        BigDecimal net = gross.add(processorFee).add(schemeFee).subtract(interchange);
+        if (net.signum() <= 0) {
+            throw new BizException(ErrorCode.CARD_SETTLEMENT_NET_INVALID,
+                    "结算净额必须大于零，当前为 " + net + "（交换费超过应收）");
+        }
         String batchNo = IdGen.no(IdPrefix.CARD_SETTLEMENT_BATCH.code());
         jdbc.update("INSERT INTO card_settlement_batch (batch_no, processor_code, legal_entity_id, currency, "
-                        + "settlement_date, gross_amount, fee_amount, scheme_fee_amount, net_amount, item_count, "
-                        + "status, idempotency_key, version, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, 0, NOW(3), NOW(3))",
-                batchNo, processorCode, legalEntityId, currency, settlementDate, gross, fee, scheme, net,
-                clearings.size(), idempotencyKey);
+                        + "settlement_date, gross_amount, fee_amount, scheme_fee_amount, interchange_amount, "
+                        + "net_amount, item_count, status, idempotency_key, version, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CREATED', ?, 0, NOW(3), NOW(3))",
+                batchNo, processorCode, legalEntityId, currency, settlementDate, gross, processorFee, schemeFee,
+                interchange, net, clearings.size(), idempotencyKey);
         Long batchId = jdbc.queryForObject(
                 "SELECT id FROM card_settlement_batch WHERE batch_no = ?", Long.class, batchNo);
         for (Map<String, Object> row : clearings) {
             String clearingNo = String.valueOf(row.get("clearing_no"));
             BigDecimal amount = new BigDecimal(String.valueOf(row.get("amount")));
+            BigDecimal itemFee = new BigDecimal(String.valueOf(row.get("item_fee")));
             int bound = jdbc.update("UPDATE card_clearing SET settlement_batch_id = ? "
                     + "WHERE clearing_no = ? AND settlement_batch_id IS NULL", batchId, clearingNo);
             if (bound == 0) {
                 throw new BizException(ErrorCode.CARD_CLEARING_SETTLED, "清算已被其他批次归集: " + clearingNo);
             }
             jdbc.update("INSERT INTO card_settlement_item (batch_id, batch_no, clearing_no, amount, fee_amount, "
-                            + "net_amount, created_at) VALUES (?, ?, ?, ?, 0, ?, NOW(3))",
-                    batchId, batchNo, clearingNo, amount, amount);
+                            + "net_amount, created_at) VALUES (?, ?, ?, ?, ?, ?, NOW(3))",
+                    batchId, batchNo, clearingNo, amount, itemFee, amount.add(itemFee));
         }
         return batch(batchNo);
+    }
+
+    /**
+     * 汇总批次内各类清算费用：处理商费用、卡组织费用、交换费应收。
+     */
+    private Map<String, BigDecimal> feeTotals(String processorCode, String currency, long legalEntityId) {
+        List<Map<String, Object>> rows = jdbc.queryForList(
+                "SELECT f.fee_type, SUM(f.fee_amount) AS fee_total FROM card_clearing_fee f "
+                        + "JOIN card_clearing cc ON cc.clearing_no = f.clearing_no "
+                        + "JOIN card_account ca ON ca.id = cc.card_account_id "
+                        + "WHERE cc.processor_code = ? AND cc.currency = ? AND ca.legal_entity_id = ? "
+                        + "AND cc.settlement_batch_id IS NULL GROUP BY f.fee_type",
+                processorCode, currency, legalEntityId);
+        Map<String, BigDecimal> totals = new LinkedHashMap<>();
+        for (Map<String, Object> row : rows) {
+            totals.put(String.valueOf(row.get("fee_type")), new BigDecimal(String.valueOf(row.get("fee_total"))));
+        }
+        return totals;
     }
 
     /**
@@ -140,26 +175,33 @@ public class CardSettlementService {
         String entity = entityCode(legalEntityId);
         long assetId = assetId(currency);
         BigDecimal gross = new BigDecimal(String.valueOf(batch.get("gross_amount")));
+        BigDecimal processorFee = new BigDecimal(String.valueOf(batch.get("fee_amount")));
         BigDecimal schemeFee = new BigDecimal(String.valueOf(batch.get("scheme_fee_amount")));
-        fundsService.platformPost(entity, assetId, gross, SubjectCode.CARD_SCHEME_PAYABLE.code(),
-                SubjectCode.BANK_DEPOSIT.code(), BusinessType.CARD_SETTLEMENT.code(), batchNo,
-                IdempotencyKeyPrefix.CARD_SETTLEMENT.code() + batchNo);
-        if (schemeFee.signum() > 0) {
-            fundsService.platformPost(entity, assetId, schemeFee, SubjectCode.CARD_SCHEME_FEE_EXPENSE.code(),
-                    SubjectCode.BANK_DEPOSIT.code(), BusinessType.CARD_SETTLEMENT.code(), batchNo + "-FEE",
-                    IdempotencyKeyPrefix.CARD_SETTLEMENT_FEE.code() + batchNo);
+        BigDecimal interchange = new BigDecimal(String.valueOf(batch.get("interchange_amount")));
+        BigDecimal payable = gross.add(processorFee).add(schemeFee);
+        BigDecimal net = payable.subtract(interchange);
+        List<FundsService.PlatformLine> lines = new ArrayList<>();
+        lines.add(new FundsService.PlatformLine(SubjectCode.CARD_SCHEME_PAYABLE.code(), EntryType.DEBIT.code(),
+                payable, "冲销卡组织待结算应付"));
+        if (interchange.signum() > 0) {
+            lines.add(new FundsService.PlatformLine(SubjectCode.CARD_SCHEME_RECEIVABLE.code(),
+                    EntryType.CREDIT.code(), interchange, "收回卡组织交换费应收"));
         }
+        lines.add(new FundsService.PlatformLine(SubjectCode.BANK_DEPOSIT.code(), EntryType.CREDIT.code(),
+                net, "银行存款支付结算净额"));
+        fundsService.platformPost(entity, assetId, BusinessType.CARD_SETTLEMENT.code(), batchNo,
+                IdempotencyKeyPrefix.CARD_SETTLEMENT.code() + batchNo,
+                "卡结算净额交割 " + net + " " + currency, lines);
         Map<String, Object> instruction = latestInstruction(((Number) batch.get("id")).longValue());
         if (instruction == null) {
             throw new BizException(ErrorCode.CARD_SETTLEMENT_STATUS_CONFLICT, "批次缺少结算指令");
         }
         Number treasuryAccountId = (Number) instruction.get("treasury_account_id");
         if (treasuryAccountId != null) {
-            BigDecimal outflow = gross.add(schemeFee);
             int updated = jdbc.update("UPDATE treasury_account_balance SET book_balance = book_balance - ?, "
                             + "available_balance = available_balance - ?, version = version + 1, updated_at = NOW(3) "
                             + "WHERE treasury_account_id = ? AND currency = ? AND available_balance >= ?",
-                    outflow, outflow, treasuryAccountId.longValue(), currency, outflow);
+                    net, net, treasuryAccountId.longValue(), currency, net);
             if (updated == 0) {
                 throw new BizException(ErrorCode.TREASURY_INSUFFICIENT, "结算资金账户余额不足");
             }
@@ -173,8 +215,8 @@ public class CardSettlementService {
                         + "transaction_type, direction, currency, amount, fee_amount, payment_reference, "
                         + "transaction_time, reconcile_status, created_at) "
                         + "VALUES (?, ?, 'CARD_SETTLEMENT', 'DEBIT', ?, ?, ?, ?, NOW(3), 'MATCHED', NOW(3))",
-                String.valueOf(batch.get("processor_code")), reference, currency, gross.add(schemeFee),
-                schemeFee, batchNo);
+                String.valueOf(batch.get("processor_code")), reference, currency, net,
+                processorFee.add(schemeFee), batchNo);
         return batch(batchNo);
     }
 

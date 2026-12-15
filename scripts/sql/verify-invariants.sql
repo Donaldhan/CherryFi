@@ -367,10 +367,10 @@ WHERE q.paid <> COALESCE((
       AND la.currency = q.currency AND la.network = q.network
 ), 0);
 
--- 卡结算：批次净额等式 gross = fee + net
+-- 卡结算：批次净额等式 net = gross + 处理商费用 + 卡组织费用 - 交换费应收
 SELECT 'card_settlement_net_equation' AS check_name, COUNT(*) AS violations
 FROM card_settlement_batch
-WHERE gross_amount <> fee_amount + net_amount;
+WHERE net_amount <> gross_amount + fee_amount + scheme_fee_amount - interchange_amount;
 
 -- 卡结算：明细合计必须等于批次 gross
 SELECT 'card_settlement_item_total' AS check_name, COUNT(*) AS violations
@@ -399,6 +399,36 @@ FROM (
     FROM ledger_account la
     JOIN ledger_entry le ON le.ledger_account_id = la.id
     WHERE la.subject_id = 2004
+    GROUP BY la.id
+) t
+WHERE t.bal < 0;
+
+-- 卡清算：用户实际扣款 = 清算本金 + 持卡人承担费用
+SELECT 'card_clearing_total_equation' AS check_name, COUNT(*) AS violations
+FROM card_clearing
+WHERE total_amount <> amount + cardholder_fee;
+
+-- 卡清算：费用金额必须大于零
+SELECT 'card_clearing_fee_positive' AS check_name, COUNT(*) AS violations
+FROM card_clearing_fee
+WHERE fee_amount <= 0;
+
+-- 卡清算：费用类型必须映射到固定科目
+SELECT 'card_fee_subject_mapping' AS check_name, COUNT(*) AS violations
+FROM card_clearing_fee
+WHERE (fee_type = 'CARDHOLDER_FEE' AND subject_code <> '4004')
+   OR (fee_type = 'FX_SPREAD' AND subject_code <> '4001')
+   OR (fee_type IN ('PROCESSOR_FEE', 'SCHEME_FEE') AND subject_code <> '5003')
+   OR (fee_type = 'INTERCHANGE' AND subject_code <> '4005');
+
+-- 卡组织应收 1102 不得出现贷方余额
+SELECT 'card_scheme_receivable_non_negative' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT la.id,
+           SUM(CASE WHEN le.entry_type = 'DEBIT' THEN le.amount ELSE -le.amount END) AS bal
+    FROM ledger_account la
+    JOIN ledger_entry le ON le.ledger_account_id = la.id
+    WHERE la.subject_id = 1102
     GROUP BY la.id
 ) t
 WHERE t.bal < 0;

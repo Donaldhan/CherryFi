@@ -1,7 +1,6 @@
 package com.cherryfi.card;
 
 import com.cherryfi.common.Req;
-import java.math.BigDecimal;
 import java.util.Map;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PathVariable;
@@ -25,14 +24,11 @@ public class CardSettlementController {
 
     @PostMapping("/settlements")
     public Map<String, Object> createBatch(@RequestBody Map<String, Object> body) {
-        BigDecimal schemeFee = body.get("schemeFee") == null
-                ? BigDecimal.ZERO : new BigDecimal(String.valueOf(body.get("schemeFee")));
         return settlementService.createBatch(
                 Req.str(body, "processorCode"),
                 Req.str(body, "settlementDate"),
                 Req.str(body, "currency"),
                 Req.lng(body, "legalEntityId"),
-                schemeFee,
                 Req.str(body, "idempotencyKey"));
     }
 

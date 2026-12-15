@@ -149,8 +149,13 @@ erDiagram
 | 解冻 | 用户冻结资金负债 `2003` | 用户可用资金负债 `2001` |
 | 冻结扣款 | 用户冻结资金负债 `2003` | 银行 `1001` / 卡组织待结算 `2004` |
 | 入金 | 支付渠道应收 `1101` | 用户可用资金负债 `2001` |
+| 卡清算（本金） | 用户冻结资金负债 `2003` | 卡组织待结算 `2004` |
+| 卡清算（持卡人手续费/汇率差） | 用户冻结资金负债 `2003` | 卡交易手续费收入 `4004` / 兑换收入 `4001` |
+| 卡清算（平台承担的处理商/卡组织费用） | 卡组织及处理商手续费支出 `5003` | 卡组织待结算 `2004` |
+| 卡清算（交换费应收） | 卡组织应收款 `1102` | 交换费收入 `4005` |
 | 卡退款 | 卡组织待结算 `2004`（已结算则银行 `1001`） | 用户可用资金负债 `2001` |
-| 卡结算 | 卡组织待结算 `2004` | 银行 `1001`（卡组织费用另记 `5003`） |
+| 卡结算（净额交割） | 卡组织待结算 `2004`（本金 + 平台费用） | 卡组织应收 `1102`（交换费）/ 银行 `1001`（净额） |
+| 卡拒付 `LOST` | 用户可用资金负债 `2001` | 银行 `1001` |
 | 内部转账 | 转出方可用负债 `2001` | 转入方可用负债 `2001` |
 
 因此：
@@ -165,10 +170,37 @@ Ledger 用户总负债 = 可用资金负债 + 冻结资金负债
 - `payment_order`：支付业务事实；`payment_attempt`：一次渠道执行；`payment_channel_event`：回调事件；`qr_payment_order`：稳定币扫码收款码与支付单。
 - 支付状态、资金状态、账务状态、外部执行状态相互独立；`UNKNOWN ≠ FAILED`。
 - `card_authorization`：授权只冻结；`card_clearing`：清算才实际扣款并记卡组织待结算 `2004`；`card_refund`、`card_chargeback` 独立关联原始交易。
-- `card_settlement_batch` / `card_settlement_item` / `card_settlement_instruction`：结算是清算之后的外部资金交割，按处理商 + 法律实体 + 币种 + 结算日归集，一笔清算只能进一个批次；结算完成时 `借 2004 / 贷 1001`，`2004` 归零。
+- `card_clearing_fee`：清算费用明细，每笔清算每种费用类型一条，记录承担方、收取方、科目、方向与金额；费用按经济实质在清算阶段确认，不在结算阶段才记录。
+- `card_settlement_batch` / `card_settlement_item` / `card_settlement_instruction`：结算是清算之后的外部资金交割，按处理商 + 法律实体 + 币种 + 结算日归集，一笔清算只能进一个批次；结算只做净额交割 `借 2004 / 贷 1102 / 贷 1001`，`2004` 与 `1102` 归零。
 - `card_dispute`：拒付/争议；`LOST` 时从用户可用余额追偿并补回银行存款。
+- `fx_rate`：交易币种对账单币种汇率，跨币种清算时用于折算本金。
 
-卡业务完整链路：授权冻结（`2001 → 2003`）→ 清算扣款并记卡组织待结算（`2003 → 2004`）→ 结算批次归集 → 生成结算指令 → 结算完成（`2004 → 1001`）。清算只确认应收应付，结算才发生外部资金交割；两者都不改变用户钱包余额。
+卡业务完整链路：授权冻结（`2001 → 2003`）→ 清算（`2003 → 2004` 本金、`2003 → 4004/4001` 持卡人费用、`5003 → 2004` 平台费用、`1102 → 4005` 交换费）→ 结算批次归集 → 生成结算指令 → 结算完成（`2004 → 1102/1001` 净额）。清算确认应收应付与各类费用，结算只履行净额交割；两者都不改变用户钱包余额。
+
+#### 卡手续费口径
+
+费用按经济实质与确认时点记账，**全部在清算阶段确认**，不推迟到结算：
+
+| 费用类型 | 承担方 | 收取方 | 科目与方向 | 资金来源 |
+| --- | --- | --- | --- | --- |
+| `CARDHOLDER_FEE` | 用户 | 平台 | `4004` 贷 | 与本金一起消耗冻结资金 |
+| `FX_SPREAD` | 用户 | 平台 | `4001` 贷 | 与本金一起消耗冻结资金 |
+| `PROCESSOR_FEE` | 平台 | 处理商 | `5003` 借 → `2004` 贷 | 增加对处理商应付 |
+| `SCHEME_FEE` | 平台 | 卡组织 | `5003` 借 → `2004` 贷 | 增加对卡组织应付 |
+| `INTERCHANGE` | 卡组织 | 平台 | `1102` 借 → `4005` 贷 | 发卡侧交换费应收 |
+
+```bash
+curl -X POST http://localhost:8080/api/v1/cards/authorizations/{authorizationNo}/clearing \
+  -H 'Content-Type: application/json' \
+  -d '{"processorCode":"PROC1","processorClearingId":"CLR-001","amount":"24","releaseRemaining":true,
+       "fees":[{"type":"PROCESSOR_FEE","amount":"0.2"},{"type":"SCHEME_FEE","amount":"0.1"},
+               {"type":"INTERCHANGE","amount":"0.3"}]}'
+```
+
+- 用户承担的费用累加到 `card_clearing.cardholder_fee`，`total_amount = amount + cardholder_fee`；卡退款只退本金，手续费不退；
+- 平台承担的费用累加到 `card_clearing.fee_amount`，并逐条写入 `card_clearing_fee`（承担方、收取方、科目、方向、金额）；
+- 结算批次自动汇总三类费用，`net_amount = gross_amount + fee_amount + scheme_fee_amount - interchange_amount`，净额必须大于零才能建批次，否则返回 `CARD_SETTLEMENT_NET_INVALID`（本期不做反向收款）；
+- 同一授权可多次清算，每笔清算按 `CARD_CLEARING + clearing_no` 独立记账；`releaseRemaining` 默认 `false`，避免提前释放剩余冻结导致后续清算失败。
 
 ### 3.5 资金与对账
 
@@ -345,6 +377,8 @@ WHERE account_id = ? AND asset_id = ?
 | 卡授权 | `(processor_code, processor_transaction_id)` 唯一 |
 | 卡清算 | `(processor_code, processor_clearing_id)` 唯一 |
 | 卡结算批次 | `idempotency_key` 唯一（同一处理商/实体/币种/结算日可多次建批次）；清算 `settlement_batch_id` 仅可绑定一次 |
+| 卡清算费用 | `(clearing_no, fee_type)` 唯一 |
+| 卡清算账务 | `(legal_entity, CARD_CLEARING, clearing_no, COMMIT)` 唯一，同一授权的多笔清算各自独立记账 |
 | 链上充值 | `(chain_id, tx_hash, event_index)` 唯一（`blockchain_transaction`、`blockchain_event`、`deposit_order` 三处） |
 | 外部流水 | `(institution_code, external_transaction_id)` 唯一 |
 
@@ -364,13 +398,13 @@ WHERE account_id = ? AND asset_id = ?
 | `LEDGER_BALANCE` | 账务余额快照与分录汇总是否一致（按账户 + 币种 + 网络） |
 | `TX_ENTRY` | `POSTED` 交易是否缺分录、是否存在孤立分录 |
 | `ACCOUNT_LEDGER` | 账户余额与账务用户负债（`2001 + 2003`）是否一致 |
-| `BUSINESS_LEDGER` | 支付成功未记账、卡已清算无 COMMIT 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录、扫码支付 `PAID` 无 `QR_PAYMENT` 交易；并校验手续费/提币 Gas/归集 Gas/扫码支付的**分录金额与单据金额一致**、**分录币种与网络同资产定义一致** |
+| `BUSINESS_LEDGER` | 支付成功未记账、卡清算无 `CARD_CLEARING` 账务、链上充值 `CREDITED` 无 `CHAIN_DEPOSIT` 分录、链上提币 `CONFIRMED` 无 `CHAIN_WITHDRAWAL` 分录、提币手续费无 `4002` 收入分录、提币 Gas 无 `CHAIN_WITHDRAWAL_GAS` 费用分录、归集 Gas 无 `CHAIN_SWEEP_GAS` 费用分录、扫码支付 `PAID` 无 `QR_PAYMENT` 交易；并校验手续费/提币 Gas/归集 Gas/扫码支付的**分录金额与单据金额一致**、**分录币种与网络同资产定义一致** |
 | `BANK` | 外部流水 `PENDING` 未匹配 |
 | `CHAIN` | 平台登记地址（`wallet_address`）净余额与 `1002` 账务净额勾稽 |
 | `GL_DETAIL` | 总账-明细账勾稽：按法律实体 + 币种 + 网络 + 科目，分录汇总的借贷发生额 vs 明细余额快照汇总 |
 | `TRIAL_BALANCE` | 试算平衡：按法律实体 + 币种 + 网络，借方发生额合计必须等于贷方发生额合计 |
 | `MERCHANT_PAYABLE` | 商户待结算勾稽：`qr_payment_order` 按商户 + 币种 + 网络汇总 `PAID` 净额，应与该商户 2002 明细账户的贷方净额一致 |
-| `CARD_SETTLEMENT` | 卡结算勾稽：批次明细合计等于 `gross`、`SETTLED` 批次必须有 `CARD_SETTLEMENT` 分录、`2004` 借方合计等于 `gross`、分录取值币种与批次一致 |
+| `CARD_SETTLEMENT` | 卡清算费用与结算勾稽：批次明细合计等于 `gross`、净额等于 `gross + 处理商费用 + 卡组织费用 − 交换费`、`SETTLED` 批次必须有 `CARD_SETTLEMENT` 分录、`2004` 借方合计等于应付合计、每条费用按科目与方向找到同额分录、分录取值币种与批次一致 |
 
 `CHAIN` 口径：平台地址流入按金额；提币流出按 `本金 + 实际链上 Gas` 计，用户手续费不进入链上流出（它只是平台收入）；归集本金发生在两个平台地址之间，净影响为 0；提币/归集 Gas 按 `gas_asset_id` 对应币种从平台地址流出中扣减，与 `借 5002 / 贷 1002` 的费用分录对应。充值地址在入账时自动登记为 `DEPOSIT`，热钱包与归集地址登记为 `SWEEP`，用户提币目标地址不登记。若同币种存在真实网络费，仍记在 `blockchain_transaction.fee_amount` 并计入流出。
 
@@ -425,8 +459,8 @@ WHERE account_id = ? AND asset_id = ?
 | GET | `/payments/qr/orders/{qrNo}` | 扫码支付单详情 |
 | POST | `/payments/callbacks` | 渠道回调（去重） |
 | POST | `/cards/accounts`、`/cards` | 创建卡账户、卡片 |
-| POST | `/cards/authorizations`、`.../clearing`、`.../refunds`、`.../reversal` | 授权、清算、退款、撤销 |
-| POST/GET | `/cards/settlements`、`.../{batchNo}/instructions`、`.../{batchNo}/complete` | 卡结算批次、结算指令、结算完成 |
+| POST | `/cards/authorizations`、`.../clearing`、`.../refunds`、`.../reversal` | 授权、清算（可带 `fees[]`）、退款、撤销 |
+| POST/GET | `/cards/settlements`、`.../{batchNo}/instructions`、`.../{batchNo}/complete` | 卡结算批次、结算指令、结算完成（净额交割） |
 | POST/GET | `/cards/disputes`、`.../{disputeNo}/resolve` | 拒付/争议创建与结案 |
 | POST | `/custody/deposits/mock` | 模拟已确认的链上充值（链上事件 + 充值单 + 入账） |
 | GET | `/custody/deposits/{depositNo}`、`/custody/deposits?accountId=` | 链上充值单详情、账户充值记录 |
@@ -487,7 +521,7 @@ bash scripts/run-all.sh
 - `docker`：启动 compose MySQL 并等待容器健康；
 - `local`：不启动容器，直接探活 `MYSQL_URL` 指向的本机实例，自动 `CREATE DATABASE IF NOT EXISTS cherryfi`，端口被占用时拒绝启动。
 
-本机场景可用 `MYSQL_BIN` 指定客户端路径（如 `/opt/homebrew/opt/mysql@5.7/bin/mysql`），用 `APP_PORT` 覆盖应用端口（默认 8080）。SQL 不变量校验会同时检查执行退出码与 41 项检查的完整性，任何一项不满足都会判定验证失败。
+本机场景可用 `MYSQL_BIN` 指定客户端路径（如 `/opt/homebrew/opt/mysql@5.7/bin/mysql`），用 `APP_PORT` 覆盖应用端口（默认 8080）。SQL 不变量校验会同时检查执行退出码与 45 项检查的完整性，任何一项不满足都会判定验证失败。
 
 ### 6.4 常量字典
 
@@ -495,14 +529,15 @@ bash scripts/run-all.sh
 
 | 枚举 / 常量类 | 用途 | 关键取值 |
 |---|---|---|
-| `SubjectCode` | 会计科目 | 1001 银行存款、1002 链上钱包资产、1101 支付渠道应收、2001 用户可用负债、2002 商户待结算、2003 用户冻结负债、2004 卡组织待结算、4001 兑换收入、4002 提币手续费收入、4003 商户收款手续费收入、5001 支付手续费支出、5002 链上网络手续费、5003 卡组织手续费支出 |
+| `SubjectCode` | 会计科目 | 1001 银行存款、1002 链上钱包资产、1101 支付渠道应收、1102 卡组织应收款、2001 用户可用负债、2002 商户待结算、2003 用户冻结负债、2004 卡组织待结算、4001 兑换收入、4002 提币手续费收入、4003 商户收款手续费收入、4004 卡交易手续费收入、4005 交换费收入、5001 支付手续费支出、5002 链上网络手续费、5003 卡组织及处理商手续费支出 |
 | `EntryType` | 借贷方向 | DEBIT / CREDIT |
-| `BusinessType` | 业务类型 | CHAIN_DEPOSIT、CHAIN_WITHDRAWAL、CHAIN_WITHDRAWAL_GAS、CHAIN_SWEEP_GAS、INTERNAL_TRANSFER、FUNDING_TO_TRADING、TRADING_TO_FUNDING、QR_PAYMENT、CARD_AUTHORIZATION、CARD_REFUND、PAYMENT_DEPOSIT、PAYMENT_WITHDRAWAL、PAYMENT_REFUND |
+| `CardFeeType` | 卡清算费用类型 | CARDHOLDER_FEE（用户→平台，4004）、FX_SPREAD（用户→平台，4001）、PROCESSOR_FEE / SCHEME_FEE（平台→处理商/卡组织，5003）、INTERCHANGE（卡组织→平台，4005）；枚举内置承担方、收取方、科目与分录方向 |
+| `BusinessType` | 业务类型 | CHAIN_DEPOSIT、CHAIN_WITHDRAWAL、CHAIN_WITHDRAWAL_GAS、CHAIN_SWEEP_GAS、INTERNAL_TRANSFER、FUNDING_TO_TRADING、TRADING_TO_FUNDING、QR_PAYMENT、CARD_AUTHORIZATION、CARD_CLEARING、CARD_REFUND、CARD_SETTLEMENT、CARD_DISPUTE、PAYMENT_DEPOSIT、PAYMENT_WITHDRAWAL、PAYMENT_REFUND |
 | `BusinessEventType` / `OperationType` | 账务事件 / 资金操作 | HOLD、RELEASE、COMMIT、POST、GAS_FEE；HOLD、RELEASE、COMMIT、CREDIT、DEBIT、TRANSFER、REVERSAL |
 | `HoldStatus` / `WithdrawalStatus` | 冻结单 / 提币单状态 | ACTIVE、PARTIALLY_RELEASED、RELEASED、PARTIALLY_CONSUMED、CONSUMED；FROZEN、BROADCASTED、CONFIRMED、FAILED |
 | `PaymentStatus` / `PaymentLedgerStatus` | 支付单业务 / 账务状态 | READY、PROCESSING、RISK_PENDING、SUCCEEDED、FAILED、RETURNED；NOT_POSTED、PENDING、POSTED、RELEASED |
 | `QrPaymentStatus` / `CardAuthorizationStatus` | 扫码单 / 卡授权状态 | CREATED、PAID；AUTHORIZED、PARTIALLY_CAPTURED、CLEARED、REVERSED |
-| `ReconciliationTaskType` / `DifferenceType` | 对账类型 / 差异类型 | 10 类检查 + ALL；34 类差异，枚举内置默认严重级别 |
+| `ReconciliationTaskType` / `DifferenceType` | 对账类型 / 差异类型 | 10 类检查 + ALL；37 类差异，枚举内置默认严重级别 |
 | `HolderType` / `AccountType` / `LedgerAccountType` | 持有人 / 账户 / 账务账户类型 | USER、ORGANIZATION、MERCHANT、PLATFORM；FUNDING、TRADING、UNIFIED_TRADING |
 | `AssetType` / `Stablecoin` | 资产类型 / 稳定币范围 | CRYPTO、FIAT；USDT、USDC |
 | `AccountStatus` / `ChainStatus` / `ExternalReconcileStatus` | 账户 / 链上 / 外部流水状态 | ACTIVE；CONFIRMED；MATCHED、PENDING |
@@ -530,10 +565,11 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - USDT（ERC20）链上充值、提币（手续费 USDT + Gas ETH）、归集（含跨币种 Gas）：口径与 USDC 一致，`1002 USDT` 独立勾稽；
 - USDT 扫码支付：USDT/USDC 收款码创建、支付后 `2001 → 2002 + 4003`、商户独立 2002 账户净额、按费率确认手续费收入、重复支付幂等、余额不足整体回滚、法币扫码被拒绝；
 - 资金账户 ↔ 统一交易账户：转入/转回、客户总额不变、跨持有人/错误类型/未开通资产被拒绝；
-- 内部转账、出金成功/失败、卡授权/清算/结算/退款、结算后退款借方切换、交易币种折算、拒付 `LOST` 追偿；
+- 内部转账、出金成功/失败、卡授权/多次清算（持卡人手续费、处理商与卡组织费用、交换费）/结算/退款、结算后退款借方切换、交易币种折算、拒付 `LOST` 追偿、未知费用类型被拒绝；
+- 卡结算净额口径：`净额 = 清算本金 + 处理商费用 + 卡组织费用 − 交换费`，结算完成同时冲销 `2004` 与 `1102`；
 - 全量对账执行 10 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` / `MERCHANT_PAYABLE` / `CARD_SETTLEMENT` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 41 项不变量全部为 0（含手续费/Gas/扫码支付/卡结算的分录金额与币种绑定校验）。
+- SQL 层 45 项不变量全部为 0（含手续费/Gas/扫码支付/卡清算费用科目映射与结算净额等式校验）。
 
 链上充值示例：
 
@@ -608,7 +644,7 @@ curl -sS -X POST http://localhost:8080/api/v1/payments/qr/orders/{qrNo}/pay \
 
 - 3 个法律实体：`US_ENTITY`、`EU_ENTITY`、`UK_ENTITY`。
 - 9 个资产：USD、EUR、GBP、BTC、ETH、USDT-ERC20、USDT-TRC20、USDC-ERC20、SOL。
-- 16 个会计科目（资产、负债、收入、费用，含 `2004` 卡组织待结算、`4002` 提币手续费收入、`4003` 商户收款手续费收入与 `5003` 卡组织手续费支出）。
+- 19 个会计科目（资产、负债、收入、费用，含 `1102` 卡组织应收款、`2004` 卡组织待结算、`4002` 提币手续费收入、`4003` 商户收款手续费收入、`4004` 卡交易手续费收入、`4005` 交换费收入与 `5003` 卡组织及处理商手续费支出）。
 - 5 个 Treasury 资金账户、8 个支付渠道、1 个 USD 虚拟卡产品。
 - 演示用户 `1001/1002/1003` 与企业 `2001`。
 

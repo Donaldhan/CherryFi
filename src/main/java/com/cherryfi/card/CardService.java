@@ -5,6 +5,8 @@ import com.cherryfi.common.constant.IdPrefix;
 
 import com.cherryfi.common.constant.BusinessType;
 import com.cherryfi.common.constant.CardAuthorizationStatus;
+import com.cherryfi.common.constant.CardFeeType;
+import com.cherryfi.common.constant.EntryType;
 import com.cherryfi.common.constant.ErrorCode;
 import com.cherryfi.common.constant.IdempotencyKeyPrefix;
 import com.cherryfi.common.constant.MockConstant;
@@ -16,6 +18,7 @@ import com.cherryfi.common.IdGen;
 import com.cherryfi.funds.FundsService;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,11 +29,16 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 发卡核心服务：授权冻结、清算扣款、退款与撤销。
  *
- * <p>授权只做 HOLD 与负债重分类，不清算；清算消耗冻结资金并记商户待结算负债；
- * 部分清算时释放剩余冻结。处理商交易 ID 与清算 ID 均落库唯一，保证重复通知幂等。</p>
+ * <p>授权只做 HOLD 与负债重分类，不清算；清算消耗冻结资金并记卡组织待结算负债，
+ * 同时按费用承担方确认持卡人手续费收入、卡组织/处理商费用与交换费应收；
+ * 部分清算时可按需释放剩余冻结。处理商交易 ID 与清算 ID 均落库唯一，保证重复通知幂等。</p>
  */
 @Service
 public class CardService {
+
+    /** 清算费用入参：type 为 {@link CardFeeType} 编码，amount 为账单币种金额。 */
+    public record CardFeeRequest(String type, BigDecimal amount) {
+    }
 
     private final JdbcTemplate jdbc;
     private final AccountService accountService;
@@ -114,16 +122,21 @@ public class CardService {
     @Transactional
     public Map<String, Object> clearing(String authorizationNo, String processorCode, String processorClearingId,
                                         BigDecimal amount, boolean releaseRemaining) {
-        return clearing(authorizationNo, processorCode, processorClearingId, amount, null, null, releaseRemaining);
+        return clearing(authorizationNo, processorCode, processorClearingId, amount, null, null, null,
+                releaseRemaining);
     }
 
     /**
-     * 清算：消耗冻结资金，可按需释放剩余冻结金额；交易币种与账单币种不一致时按汇率折算。
+     * 清算：消耗冻结资金、按费用承担方拆分记账，可按需释放剩余冻结金额。
+     *
+     * <p>账单币种金额为清算本金（应付卡组织），交易币种与账单币种不一致时按汇率折算。
+     * 费用按承担方分别处理：持卡人承担的费用与本金一起消耗冻结资金并确认收入；
+     * 平台承担的处理商/卡组织费用确认 5003 支出并计入 2004 应付；交换费确认 1102 应收与 4005 收入。</p>
      */
     @Transactional
     public Map<String, Object> clearing(String authorizationNo, String processorCode, String processorClearingId,
                                         BigDecimal amount, BigDecimal transactionAmount, String transactionCurrency,
-                                        boolean releaseRemaining) {
+                                        List<CardFeeRequest> fees, boolean releaseRemaining) {
         List<Map<String, Object>> existing = jdbc.queryForList(
                 "SELECT * FROM card_clearing WHERE processor_code = ? AND processor_clearing_id = ?",
                 processorCode, processorClearingId);
@@ -146,14 +159,20 @@ public class CardService {
             billingAmount = transactionAmount.multiply(fxRate).setScale(18, java.math.RoundingMode.HALF_UP);
             transactionAmountUsed = transactionAmount;
         }
+        Map<CardFeeType, BigDecimal> feeAmounts = feeAmounts(fees);
+        BigDecimal userFee = sumBySource(feeAmounts, CardFeeType.Source.USER_HOLD);
+        BigDecimal platformFee = sumBySource(feeAmounts, CardFeeType.Source.PLATFORM_EXPENSE);
         BigDecimal remaining = new BigDecimal(String.valueOf(auth.get("remaining_hold_amount")));
-        if (billingAmount.compareTo(remaining) > 0) {
-            throw new BizException(ErrorCode.CLEARING_EXCEEDED, "清算金额超过剩余冻结: " + remaining);
+        BigDecimal totalDebit = billingAmount.add(userFee);
+        if (totalDebit.compareTo(remaining) > 0) {
+            throw new BizException(ErrorCode.CLEARING_EXCEEDED, "清算本金与用户手续费合计超过剩余冻结: " + remaining);
         }
         String holdNo = String.valueOf(auth.get("hold_no"));
         String clearingNo = IdGen.no(IdPrefix.CARD_CLEARING.code());
-        fundsService.commit(holdNo, billingAmount, IdempotencyKeyPrefix.CARD_CLEAR.code() + clearingNo, SubjectCode.CARD_SCHEME_PAYABLE.code());
-        BigDecimal leftover = remaining.subtract(billingAmount);
+        fundsService.commitWithFees(holdNo, billingAmount, userFee,
+                IdempotencyKeyPrefix.CARD_CLEAR.code() + clearingNo, SubjectCode.CARD_SCHEME_PAYABLE.code(),
+                BusinessType.CARD_CLEARING.code(), clearingNo, feeLedgerLines(feeAmounts));
+        BigDecimal leftover = remaining.subtract(totalDebit);
         if (releaseRemaining && leftover.signum() > 0) {
             fundsService.release(holdNo, leftover, IdempotencyKeyPrefix.CARD_RELEASE.code() + clearingNo);
         }
@@ -163,14 +182,85 @@ public class CardService {
                         + "remaining_hold_amount = ?, authorization_status = ?, version = version + 1, updated_at = NOW(3) "
                         + "WHERE authorization_no = ?", billingAmount, newRemaining, status, authorizationNo);
         jdbc.update("INSERT INTO card_clearing (clearing_no, processor_code, processor_clearing_id, authorization_no, "
-                        + "card_id, card_account_id, account_id, currency, amount, transaction_amount, fx_rate, "
-                        + "fee_amount, status, clearing_time, created_at, updated_at) "
-                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 'POSTED', NOW(3), NOW(3), NOW(3))",
+                        + "card_id, card_account_id, account_id, currency, amount, cardholder_fee, total_amount, "
+                        + "transaction_amount, fx_rate, fee_amount, status, clearing_time, created_at, updated_at) "
+                        + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', NOW(3), NOW(3), NOW(3))",
                 clearingNo, processorCode, processorClearingId, authorizationNo, auth.get("card_id"),
-                auth.get("card_account_id"), auth.get("account_id"), billingCurrency, billingAmount,
-                transactionAmountUsed, fxRate);
+                auth.get("card_account_id"), auth.get("account_id"), billingCurrency, billingAmount, userFee,
+                totalDebit, transactionAmountUsed, fxRate, platformFee);
+        for (Map.Entry<CardFeeType, BigDecimal> entry : feeAmounts.entrySet()) {
+            CardFeeType type = entry.getKey();
+            jdbc.update("INSERT INTO card_clearing_fee (clearing_no, authorization_no, fee_type, fee_payer, "
+                            + "fee_bearer, subject_code, fee_direction, fee_amount, currency, fee_status, "
+                            + "created_at, updated_at) "
+                            + "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'POSTED', NOW(3), NOW(3))",
+                    clearingNo, authorizationNo, type.code(), type.payer(), type.bearer(), type.subjectCode(),
+                    type.direction(), entry.getValue(), billingCurrency);
+        }
         recordAuthorizationEvent(authorizationNo, CardEventType.CAPTURE.code(), MockConstant.EVENT_PREFIX + processorClearingId, billingAmount, billingCurrency);
         return clearing(clearingNo);
+    }
+
+    /**
+     * 解析并校验清算费用入参：类型必须已知、金额必须大于零、同一清算内类型不可重复。
+     */
+    private Map<CardFeeType, BigDecimal> feeAmounts(List<CardFeeRequest> fees) {
+        Map<CardFeeType, BigDecimal> amounts = new LinkedHashMap<>();
+        if (fees == null) {
+            return amounts;
+        }
+        for (CardFeeRequest fee : fees) {
+            CardFeeType type = CardFeeType.of(fee.type());
+            if (type == null) {
+                throw new BizException(ErrorCode.CARD_FEE_TYPE_INVALID, "不支持的费用类型: " + fee.type());
+            }
+            if (fee.amount() == null || fee.amount().signum() <= 0) {
+                throw new BizException(ErrorCode.INVALID_AMOUNT, "费用金额必须大于零: " + fee.type());
+            }
+            if (amounts.put(type, fee.amount()) != null) {
+                throw new BizException(ErrorCode.CARD_FEE_TYPE_INVALID, "费用类型重复: " + fee.type());
+            }
+        }
+        return amounts;
+    }
+
+    private BigDecimal sumBySource(Map<CardFeeType, BigDecimal> fees, CardFeeType.Source source) {
+        BigDecimal total = BigDecimal.ZERO;
+        for (Map.Entry<CardFeeType, BigDecimal> entry : fees.entrySet()) {
+            if (entry.getKey().source() == source) {
+                total = total.add(entry.getValue());
+            }
+        }
+        return total;
+    }
+
+    /**
+     * 费用明细转平台侧分录：持卡人承担贷记收入；平台承担借记费用并贷记应付；交换费借记应收并贷记收入。
+     */
+    private List<FundsService.PlatformLine> feeLedgerLines(Map<CardFeeType, BigDecimal> fees) {
+        List<FundsService.PlatformLine> lines = new ArrayList<>();
+        for (Map.Entry<CardFeeType, BigDecimal> entry : fees.entrySet()) {
+            CardFeeType type = entry.getKey();
+            BigDecimal feeAmount = entry.getValue();
+            switch (type.source()) {
+                case USER_HOLD -> lines.add(new FundsService.PlatformLine(type.subjectCode(),
+                        EntryType.CREDIT.code(), feeAmount, "持卡人承担手续费/汇率差"));
+                case PLATFORM_EXPENSE -> {
+                    lines.add(new FundsService.PlatformLine(type.subjectCode(), EntryType.DEBIT.code(), feeAmount,
+                            "平台承担卡组织/处理商费用"));
+                    lines.add(new FundsService.PlatformLine(SubjectCode.CARD_SCHEME_PAYABLE.code(),
+                            EntryType.CREDIT.code(), feeAmount, "计入卡组织待结算应付"));
+                }
+                case SCHEME_RECEIVABLE -> {
+                    lines.add(new FundsService.PlatformLine(SubjectCode.CARD_SCHEME_RECEIVABLE.code(),
+                            EntryType.DEBIT.code(), feeAmount, "卡组织交换费应收"));
+                    lines.add(new FundsService.PlatformLine(type.subjectCode(), EntryType.CREDIT.code(), feeAmount,
+                            "交换费收入"));
+                }
+                default -> throw new BizException(ErrorCode.CARD_FEE_TYPE_INVALID, "未知费用来源: " + type.code());
+            }
+        }
+        return lines;
     }
 
     /**
@@ -265,8 +355,12 @@ public class CardService {
         }
         Map<String, Object> result = new LinkedHashMap<>(rows.get(0));
         result.put("clearings", jdbc.queryForList(
-                "SELECT clearing_no, processor_clearing_id, amount, status, created_at FROM card_clearing "
+                "SELECT clearing_no, processor_clearing_id, amount, cardholder_fee, total_amount, fee_amount, "
+                        + "status, created_at FROM card_clearing "
                         + "WHERE authorization_no = ? ORDER BY id", authorizationNo));
+        result.put("fees", jdbc.queryForList(
+                "SELECT clearing_no, fee_type, fee_payer, fee_bearer, fee_amount, currency, fee_status "
+                        + "FROM card_clearing_fee WHERE authorization_no = ? ORDER BY id", authorizationNo));
         result.put("refunds", jdbc.queryForList(
                 "SELECT refund_no, amount, status, created_at FROM card_refund WHERE authorization_no = ? ORDER BY id",
                 authorizationNo));
@@ -274,8 +368,12 @@ public class CardService {
     }
 
     private Map<String, Object> clearing(String clearingNo) {
-        return new LinkedHashMap<>(jdbc.queryForMap(
+        Map<String, Object> result = new LinkedHashMap<>(jdbc.queryForMap(
                 "SELECT * FROM card_clearing WHERE clearing_no = ?", clearingNo));
+        result.put("fees", jdbc.queryForList(
+                "SELECT fee_type, fee_payer, fee_bearer, subject_code, fee_amount, currency, fee_status "
+                        + "FROM card_clearing_fee WHERE clearing_no = ? ORDER BY id", clearingNo));
+        return result;
     }
 
     private Map<String, Object> refund(String refundNo) {

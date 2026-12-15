@@ -140,7 +140,7 @@ public class FundsService {
     }
 
     /**
-     * 消耗冻结资金（最终扣款）。creditSubjectCode 决定贷方归属：提现记银行存款 1001，卡清算记商户待结算 2002。
+     * 消耗冻结资金（最终扣款）。creditSubjectCode 决定贷方归属：提现记银行存款 1001，卡清算记卡组织待结算 2004。
      */
     @Transactional
     public Map<String, Object> commit(String holdNo, BigDecimal amount, String idempotencyKey,
@@ -158,11 +158,42 @@ public class FundsService {
                                              String idempotencyKey, String creditSubjectCode,
                                              String feeSubjectCode) {
         BigDecimal fee = feeAmount == null ? BigDecimal.ZERO : feeAmount;
-        if (amount.signum() <= 0 || fee.signum() < 0) {
-            throw new BizException(ErrorCode.LEDGER_INVALID, "扣款本金必须大于零，手续费不能为负");
-        }
         if (fee.signum() > 0 && (feeSubjectCode == null || feeSubjectCode.isBlank())) {
             throw new BizException(ErrorCode.LEDGER_INVALID, "收取手续费时必须指定收入科目");
+        }
+        List<PlatformLine> lines = fee.signum() > 0
+                ? List.of(new PlatformLine(feeSubjectCode, EntryType.CREDIT.code(), fee, "平台手续费收入"))
+                : List.of();
+        return commitCore(holdNo, amount, fee, idempotencyKey, creditSubjectCode, null, null, lines);
+    }
+
+    /**
+     * 消耗冻结资金并按费用明细拆分记账（卡清算使用）。
+     *
+     * <p>principal 为清算本金，userFee 为持卡人承担的费用，两者共同消耗冻结资金；
+     * extraLines 承载平台侧其余分录（手续费收入、卡组织费用、交换费应收），
+     * 其借贷净额由账务层平衡校验兜底，业务参数不合法时整笔回滚。</p>
+     */
+    @Transactional
+    public Map<String, Object> commitWithFees(String holdNo, BigDecimal principal, BigDecimal userFee,
+                                              String idempotencyKey, String creditSubjectCode,
+                                              String businessType, String businessNo,
+                                              List<PlatformLine> extraLines) {
+        return commitCore(holdNo, principal, userFee == null ? BigDecimal.ZERO : userFee, idempotencyKey,
+                creditSubjectCode, businessType, businessNo, extraLines == null ? List.of() : extraLines);
+    }
+
+    /**
+     * 冻结资金扣款核心逻辑。
+     *
+     * <p>businessType / businessNo 为空时沿用冻结单上的业务维度；卡清算显式传入
+     * {@code CARD_CLEARING + clearingNo}，让同一授权的多次清算各自产生独立账务交易。</p>
+     */
+    private Map<String, Object> commitCore(String holdNo, BigDecimal amount, BigDecimal fee,
+                                           String idempotencyKey, String creditSubjectCode,
+                                           String businessType, String businessNo, List<PlatformLine> extraLines) {
+        if (amount == null || amount.signum() <= 0 || fee.signum() < 0) {
+            throw new BizException(ErrorCode.LEDGER_INVALID, "扣款本金必须大于零，手续费不能为负");
         }
         Map<String, Object> existing = findOperation(idempotencyKey);
         if (existing != null) {
@@ -176,8 +207,9 @@ public class FundsService {
         if (total.compareTo(remaining) > 0) {
             throw new BizException(ErrorCode.HOLD_EXCEEDED, "扣款金额超过剩余冻结: " + remaining);
         }
-        String opNo = createOperation(idempotencyKey, String.valueOf(hold.get("business_type")),
-                String.valueOf(hold.get("business_no")), OperationType.COMMIT.code(), accountId, assetId, total);
+        String bizType = businessType == null ? String.valueOf(hold.get("business_type")) : businessType;
+        String bizNo = businessNo == null ? String.valueOf(hold.get("business_no")) : businessNo;
+        String opNo = createOperation(idempotencyKey, bizType, bizNo, OperationType.COMMIT.code(), accountId, assetId, total);
         int holdRows = jdbc.update("UPDATE account_hold SET consumed_amount = consumed_amount + ?, status = "
                         + "CASE WHEN hold_amount - (consumed_amount + ?) - released_amount = 0 THEN 'CONSUMED' "
                         + "ELSE 'PARTIALLY_CONSUMED' END, version = version + 1, updated_at = NOW(3) "
@@ -201,12 +233,14 @@ public class FundsService {
                 total, "用户冻结资金负债"));
         entries.add(new EntryLine(ensurePlatform(creditSubjectCode, entity, asset), asset.code, asset.network,
                 EntryType.CREDIT.code(), amount, "平台结算/银行科目"));
-        if (fee.signum() > 0) {
-            entries.add(new EntryLine(ensurePlatform(feeSubjectCode, entity, asset), asset.code, asset.network,
-                    EntryType.CREDIT.code(), fee, "平台手续费收入"));
+        for (PlatformLine line : extraLines) {
+            if (line.amount() == null || line.amount().signum() <= 0) {
+                throw new BizException(ErrorCode.INVALID_AMOUNT, "记账金额必须大于零: " + line.subjectCode());
+            }
+            entries.add(new EntryLine(ensurePlatform(line.subjectCode(), entity, asset), asset.code, asset.network,
+                    line.entryType(), line.amount(), line.memo()));
         }
-        ledgerService.post(new PostCommand(String.valueOf(hold.get("business_type")),
-                String.valueOf(hold.get("business_no")), OperationType.COMMIT.code(), idempotencyKey + IdempotencyKeyPrefix.LEDGER_SUFFIX, OperationType.COMMIT.code(),
+        ledgerService.post(new PostCommand(bizType, bizNo, OperationType.COMMIT.code(), idempotencyKey + IdempotencyKeyPrefix.LEDGER_SUFFIX, OperationType.COMMIT.code(),
                 entity, asset.code, "冻结资金扣款 " + total + " " + asset.code, null, entries));
         completeOperation(opNo);
         return operationResult(opNo);
@@ -215,24 +249,26 @@ public class FundsService {
     /**
      * 平台科目间记账（无用户账户参与），用于卡结算等平台自有资金交割。
      *
-     * <p>借方科目表示应付/费用的释放，贷方科目表示银行存款等资产的减少。</p>
+     * <p>支持多行分录：结算完成时借记 2004 应付、贷记 1102 交换费应收与 1001 银行存款。</p>
      */
     @Transactional
-    public Map<String, Object> platformPost(String entity, long assetId, BigDecimal amount,
-                                            String debitSubjectCode, String creditSubjectCode,
-                                            String businessType, String businessNo, String idempotencyKey) {
-        if (amount.signum() <= 0) {
-            throw new BizException(ErrorCode.INVALID_AMOUNT, "记账金额必须大于零");
+    public Map<String, Object> platformPost(String entity, long assetId, String businessType, String businessNo,
+                                            String idempotencyKey, String description, List<PlatformLine> lines) {
+        if (lines == null || lines.isEmpty()) {
+            throw new BizException(ErrorCode.LEDGER_INVALID, "平台记账至少需要一条分录");
         }
         AssetInfo asset = asset(assetId);
+        List<EntryLine> entries = new java.util.ArrayList<>();
+        for (PlatformLine line : lines) {
+            if (line.amount() == null || line.amount().signum() <= 0) {
+                throw new BizException(ErrorCode.INVALID_AMOUNT, "记账金额必须大于零: " + line.subjectCode());
+            }
+            entries.add(new EntryLine(ensurePlatform(line.subjectCode(), entity, asset), asset.code, asset.network,
+                    line.entryType(), line.amount(), line.memo()));
+        }
         return ledgerService.post(new PostCommand(businessType, businessNo, BusinessEventType.POST.code(),
                 idempotencyKey + IdempotencyKeyPrefix.LEDGER_SUFFIX, EntryType.DEBIT.code(), entity,
-                asset.code, "平台科目划转 " + amount + " " + asset.code, null,
-                List.of(
-                        new EntryLine(ensurePlatform(debitSubjectCode, entity, asset), asset.code, asset.network,
-                                EntryType.DEBIT.code(), amount, "平台待结算/费用"),
-                        new EntryLine(ensurePlatform(creditSubjectCode, entity, asset), asset.code, asset.network,
-                                EntryType.CREDIT.code(), amount, "平台银行/资产"))));
+                asset.code, description, null, entries));
     }
 
     /**
@@ -538,6 +574,12 @@ public class FundsService {
     // ------------------------------------------------------------------
 
     private record AssetInfo(long id, String code, String network, String type) {
+    }
+
+    /**
+     * 平台侧分录行：subjectCode 决定科目，entryType 决定借贷方向。
+     */
+    public record PlatformLine(String subjectCode, String entryType, BigDecimal amount, String memo) {
     }
 
     private AssetInfo asset(long assetId) {

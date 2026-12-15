@@ -19,8 +19,9 @@ import org.springframework.transaction.annotation.Transactional;
 /**
  * 对账服务：从多个独立数据维度发现差异，但不对历史分录做直接修改。
  *
- * <p>支持 9 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
- * 外部流水未匹配、链上地址余额勾稽、总账-明细账勾稽、试算平衡、商户待结算勾稽。</p>
+ * <p>支持 10 类检查：借贷平衡、交易-分录完整性、账户-账务一致性、业务-账务一致性、
+ * 外部流水未匹配、链上地址余额勾稽、总账-明细账勾稽、试算平衡、商户待结算勾稽、
+ * 卡清算费用与结算勾稽。</p>
  * <p>任务统计：{@code total_count} 为执行的检查项数，{@code matched_count} 为无差异的检查项数，
  * {@code difference_count} 为差异条数。</p>
  */
@@ -261,14 +262,14 @@ public class ReconciliationService {
                     String.valueOf(row.get("currency_code")), null, null));
         }
         List<Map<String, Object>> cardRows = jdbc.queryForList(
-                "SELECT ca.authorization_no, ca.billing_currency, ca.captured_amount FROM card_authorization ca "
-                        + "LEFT JOIN ledger_transaction lt ON lt.business_no = ca.authorization_no "
-                        + "AND lt.business_type = 'CARD_AUTHORIZATION' AND lt.business_event_type = 'COMMIT' "
-                        + "WHERE ca.captured_amount > 0 AND lt.id IS NULL");
+                "SELECT cc.clearing_no, cc.currency, cc.total_amount FROM card_clearing cc "
+                        + "LEFT JOIN ledger_transaction lt ON lt.business_no = cc.clearing_no "
+                        + "AND lt.business_type = 'CARD_CLEARING' AND lt.business_event_type = 'COMMIT' "
+                        + "WHERE lt.id IS NULL");
         for (Map<String, Object> row : cardRows) {
             diffs.add(new Diff(DifferenceType.CARD_CLEARING_WITHOUT_LEDGER.code(), DifferenceType.CARD_CLEARING_WITHOUT_LEDGER.severity(),
-                    String.valueOf(row.get("authorization_no")), String.valueOf(row.get("billing_currency")),
-                    null, dec(row.get("captured_amount"))));
+                    String.valueOf(row.get("clearing_no")), String.valueOf(row.get("currency")),
+                    null, dec(row.get("total_amount"))));
         }
         List<Map<String, Object>> depositRows = jdbc.queryForList(
                 "SELECT d.deposit_no, am.asset_code, d.amount FROM deposit_order d "
@@ -553,18 +554,21 @@ public class ReconciliationService {
                     String.valueOf(row.get("currency")), dec(row.get("gross_amount")), dec(row.get("item_total"))));
         }
         List<Map<String, Object>> amounts = jdbc.queryForList(
-                "SELECT b.batch_no, b.currency, b.gross_amount, COALESCE(SUM(le.amount), 0) AS posted "
+                "SELECT b.batch_no, b.currency, b.gross_amount + b.fee_amount + b.scheme_fee_amount AS payable_amount, "
+                        + "COALESCE(SUM(le.amount), 0) AS posted "
                         + "FROM card_settlement_batch b "
                         + "LEFT JOIN ledger_transaction lt ON lt.business_type = 'CARD_SETTLEMENT' "
                         + "  AND lt.business_no = b.batch_no "
                         + "LEFT JOIN ledger_entry le ON le.transaction_id = lt.id AND le.subject_id = 2004 "
                         + "  AND le.entry_type = 'DEBIT' "
-                        + "WHERE b.status = 'SETTLED' GROUP BY b.batch_no, b.currency, b.gross_amount "
-                        + "HAVING COALESCE(SUM(le.amount), 0) > 0 AND COALESCE(SUM(le.amount), 0) <> b.gross_amount");
+                        + "WHERE b.status = 'SETTLED' "
+                        + "GROUP BY b.batch_no, b.currency, b.gross_amount, b.fee_amount, b.scheme_fee_amount "
+                        + "HAVING COALESCE(SUM(le.amount), 0) > 0 "
+                        + "AND COALESCE(SUM(le.amount), 0) <> b.gross_amount + b.fee_amount + b.scheme_fee_amount");
         for (Map<String, Object> row : amounts) {
             diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_AMOUNT_MISMATCH.code(),
                     DifferenceType.CARD_SETTLEMENT_AMOUNT_MISMATCH.severity(), "BATCH:" + row.get("batch_no"),
-                    String.valueOf(row.get("currency")), dec(row.get("gross_amount")), dec(row.get("posted"))));
+                    String.valueOf(row.get("currency")), dec(row.get("payable_amount")), dec(row.get("posted"))));
         }
         List<Map<String, Object>> currencies = jdbc.queryForList(
                 "SELECT b.batch_no, b.currency, le.currency AS entry_currency FROM card_settlement_batch b "
@@ -576,6 +580,50 @@ public class ReconciliationService {
             diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_CURRENCY_MISMATCH.code(),
                     DifferenceType.CARD_SETTLEMENT_CURRENCY_MISMATCH.severity(), "BATCH:" + row.get("batch_no"),
                     String.valueOf(row.get("currency")), BigDecimal.ONE, BigDecimal.ZERO));
+        }
+        List<Map<String, Object>> nets = jdbc.queryForList(
+                "SELECT batch_no, currency, net_amount, gross_amount + fee_amount + scheme_fee_amount "
+                        + "- interchange_amount AS calc_net FROM card_settlement_batch "
+                        + "WHERE net_amount <> gross_amount + fee_amount + scheme_fee_amount - interchange_amount");
+        for (Map<String, Object> row : nets) {
+            diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_NET_MISMATCH.code(),
+                    DifferenceType.CARD_SETTLEMENT_NET_MISMATCH.severity(), "BATCH:" + row.get("batch_no"),
+                    String.valueOf(row.get("currency")), dec(row.get("calc_net")), dec(row.get("net_amount"))));
+        }
+        checkCardFees(diffs);
+    }
+
+    /**
+     * 卡清算费用勾稽：同一清算、同一科目的费用合计必须与 CARD_CLEARING 账务中同方向的分录金额一致。
+     *
+     * <p>处理商费用与卡组织费用共用 5003，因此按科目聚合后比对，而不是逐条费用类型比对。</p>
+     */
+    private void checkCardFees(List<Diff> diffs) {
+        List<Map<String, Object>> fees = jdbc.queryForList(
+                "SELECT f.clearing_no, f.subject_code, f.currency, f.expected, "
+                        + "CASE f.fee_direction WHEN 'CREDIT' THEN COALESCE(e.credit_posted, 0) "
+                        + "  ELSE COALESCE(e.debit_posted, 0) END AS posted "
+                        + "FROM (SELECT clearing_no, subject_code, fee_direction, currency, "
+                        + "  SUM(fee_amount) AS expected FROM card_clearing_fee "
+                        + "  GROUP BY clearing_no, subject_code, fee_direction, currency) f "
+                        + "LEFT JOIN (SELECT e.business_no, ls.subject_code, "
+                        + "  SUM(CASE WHEN e.entry_type = 'CREDIT' THEN e.amount ELSE -e.amount END) AS credit_posted, "
+                        + "  SUM(CASE WHEN e.entry_type = 'DEBIT' THEN e.amount ELSE -e.amount END) AS debit_posted "
+                        + "  FROM ledger_entry e JOIN ledger_subject ls ON ls.id = e.subject_id "
+                        + "  WHERE e.business_type = 'CARD_CLEARING' "
+                        + "  GROUP BY e.business_no, ls.subject_code) e "
+                        + "  ON e.business_no = f.clearing_no AND e.subject_code = f.subject_code");
+        for (Map<String, Object> row : fees) {
+            BigDecimal expected = dec(row.get("expected"));
+            BigDecimal actual = dec(row.get("posted"));
+            if (actual.compareTo(expected) == 0) {
+                continue;
+            }
+            DifferenceType type = actual.signum() == 0
+                    ? DifferenceType.CARD_FEE_WITHOUT_LEDGER : DifferenceType.CARD_FEE_AMOUNT_MISMATCH;
+            diffs.add(new Diff(type.code(), type.severity(),
+                    row.get("clearing_no") + "/" + row.get("subject_code"),
+                    String.valueOf(row.get("currency")), expected, actual));
         }
     }
 

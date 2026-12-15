@@ -346,7 +346,7 @@ http POST "/payments/$WD2_NO/settle" '{"success":false}' >/dev/null
 assert_eq "失败出金后余额不变" "$(bal "$ACC_A" 1 total_balance)" "655"
 assert_eq "失败出金后冻结额归零" "$(bal "$ACC_A" 1 frozen_balance)" "0"
 
-echo "== 8. 卡授权 50 -> 清算 45 -> 退款 10 =="
+echo "== 8. 卡授权 50 -> 两笔清算（含手续费）-> 退款 10 =="
 CACC="$(http POST /cards/accounts "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"legalEntityId\":1}" | jget id)"
 CARD="$(http POST /cards "{\"cardAccountId\":$CACC,\"productId\":1}")"
 CARD_NO="$(echo "$CARD" | jget card_no)"
@@ -355,20 +355,49 @@ AUTH_NO="$(echo "$AUTH" | jget authorization_no)"
 assert_eq "授权后冻结额" "$(bal "$ACC_A" 1 frozen_balance)" "50"
 assert_eq "授权后总余额不变" "$(bal "$ACC_A" 1 total_balance)" "655"
 
-http POST "/cards/authorizations/$AUTH_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR-$RUN\",\"amount\":\"45\",\"releaseRemaining\":true}" >/dev/null
-assert_eq "清算 45 后总余额" "$(bal "$ACC_A" 1 total_balance)" "610"
-assert_eq "清算后剩余冻结释放" "$(bal "$ACC_A" 1 frozen_balance)" "0"
-assert_eq "清算后 2004 卡组织待结算" "$(ledger_net 2004 USD)" "45"
+# 第一笔清算：本金 20 + 持卡人手续费 1，不释放剩余冻结（验证同一授权可多次清算）
+CLR1_BODY="{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR-$RUN\",\"amount\":\"20\",\"releaseRemaining\":false,\"fees\":[{\"type\":\"CARDHOLDER_FEE\",\"amount\":\"1\"}]}"
+CLR1="$(http POST "/cards/authorizations/$AUTH_NO/clearing" "$CLR1_BODY")"
+assert_eq "清算1 用户扣款合计" "$(dec_sub "$(echo "$CLR1" | jget total_amount)" 0)" "21"
+assert_eq "清算1 持卡人手续费" "$(dec_sub "$(echo "$CLR1" | jget cardholder_fee)" 0)" "1"
+assert_eq "清算1 后总余额" "$(bal "$ACC_A" 1 total_balance)" "634"
+assert_eq "清算1 后剩余冻结" "$(bal "$ACC_A" 1 frozen_balance)" "29"
+assert_eq "清算1 后 2004 卡组织待结算" "$(ledger_net 2004 USD)" "20"
+assert_eq "清算1 后 4004 卡交易手续费收入" "$(ledger_net 4004 USD)" "1"
+assert_eq "重复清算1幂等标记" "$(http POST "/cards/authorizations/$AUTH_NO/clearing" "$CLR1_BODY" | jget idempotent)" "True"
 
-echo "== 8d. 卡结算批次 -> 指令 -> 完成 =="
+TMP_BODY="$(mktemp)"
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/cards/authorizations/$AUTH_NO/clearing" \
+  -H 'Content-Type: application/json' \
+  -d "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR-BAD-$RUN\",\"amount\":\"1\",\"fees\":[{\"type\":\"UNKNOWN_FEE\",\"amount\":\"1\"}]}")"
+assert_eq "未知费用类型被拒绝(HTTP)" "$CODE" "400"
+assert_eq "未知费用类型错误码" "$(cat "$TMP_BODY" | jget code)" "CARD_FEE_TYPE_INVALID"
+rm -f "$TMP_BODY"
+
+# 第二笔清算：本金 24 + 处理商 0.2 + 卡组织 0.1 + 交换费 0.3，释放剩余冻结
+http POST "/cards/authorizations/$AUTH_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR2-$RUN\",\"amount\":\"24\",\"releaseRemaining\":true,\"fees\":[{\"type\":\"PROCESSOR_FEE\",\"amount\":\"0.2\"},{\"type\":\"SCHEME_FEE\",\"amount\":\"0.1\"},{\"type\":\"INTERCHANGE\",\"amount\":\"0.3\"}]}" >/dev/null
+assert_eq "清算2 后总余额" "$(bal "$ACC_A" 1 total_balance)" "610"
+assert_eq "清算2 后剩余冻结释放" "$(bal "$ACC_A" 1 frozen_balance)" "0"
+assert_eq "累计清算本金" "$(dec_sub "$(http GET "/cards/authorizations/$AUTH_NO" | jget captured_amount)" 0)" "44"
+assert_eq "清算后 2004 卡组织待结算（本金+平台费用）" "$(ledger_net 2004 USD)" "44.3"
+assert_eq "清算后 5003 卡组织及处理商手续费支出" "$(ledger_net 5003 USD)" "0.3"
+assert_eq "清算后 1102 卡组织应收款" "$(ledger_net 1102 USD)" "0.3"
+assert_eq "清算后 4005 交换费收入" "$(ledger_net 4005 USD)" "0.3"
+
+echo "== 8d. 卡结算批次 -> 指令 -> 完成（净额 = 本金 + 平台费用 - 交换费）=="
 CS_BATCH="$(http POST /cards/settlements "{\"processorCode\":\"PROC1\",\"settlementDate\":\"$(date +%F)\",\"currency\":\"USD\",\"legalEntityId\":1,\"idempotencyKey\":\"VERIFY-CS-$RUN\"}")"
 CS_NO="$(echo "$CS_BATCH" | jget batch_no)"
-assert_eq "卡结算批次总额" "$(dec_sub "$(echo "$CS_BATCH" | jget gross_amount)" 0)" "45"
+assert_eq "卡结算批次清算本金合计" "$(dec_sub "$(echo "$CS_BATCH" | jget gross_amount)" 0)" "44"
+assert_eq "卡结算批次处理商费用" "$(dec_sub "$(echo "$CS_BATCH" | jget fee_amount)" 0)" "0.2"
+assert_eq "卡结算批次卡组织费用" "$(dec_sub "$(echo "$CS_BATCH" | jget scheme_fee_amount)" 0)" "0.1"
+assert_eq "卡结算批次交换费应收" "$(dec_sub "$(echo "$CS_BATCH" | jget interchange_amount)" 0)" "0.3"
+assert_eq "卡结算批次净额" "$(dec_sub "$(echo "$CS_BATCH" | jget net_amount)" 0)" "44"
 assert_eq "卡结算批次状态" "$(echo "$CS_BATCH" | jget status)" "CREATED"
 http POST "/cards/settlements/$CS_NO/instructions" "{}" >/dev/null
 http POST "/cards/settlements/$CS_NO/complete" "{\"externalRef\":\"EXT-CS-$RUN\"}" >/dev/null
 assert_eq "卡结算完成状态" "$(http GET "/cards/settlements/$CS_NO" | jget status)" "SETTLED"
 assert_eq "结算后 2004 卡组织待结算余额" "$(ledger_net 2004 USD)" "0"
+assert_eq "结算后 1102 卡组织应收款归零" "$(ledger_net 1102 USD)" "0"
 assert_eq "卡结算完成幂等" "$(http POST "/cards/settlements/$CS_NO/complete" "{\"externalRef\":\"EXT-CS-$RUN\"}" | jget status)" "SETTLED"
 
 http POST "/cards/authorizations/$AUTH_NO/refunds" "{\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-CARD-REF-$RUN\"}" >/dev/null
@@ -468,9 +497,9 @@ FX_BEFORE="$(bal "$ACC_A" 1 total_balance)"
 CACC_FX="$(http POST /cards/accounts "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"legalEntityId\":1}" | jget id)"
 CARD_FX="$(http POST /cards "{\"cardAccountId\":$CACC_FX,\"productId\":1}")"
 CARD_FX_NO="$(echo "$CARD_FX" | jget card_no)"
-AUTH_FX="$(http POST /cards/authorizations "{\"processorCode\":\"PROC1\",\"processorTransactionId\":\"PTX2-$RUN\",\"cardNo\":\"$CARD_FX_NO\",\"amount\":\"50\",\"currency\":\"EUR\",\"merchantName\":\"Verify FX\",\"mcc\":\"5812\"}")"
+AUTH_FX="$(http POST /cards/authorizations "{\"processorCode\":\"PROC1\",\"processorTransactionId\":\"PTX-FX-$RUN\",\"cardNo\":\"$CARD_FX_NO\",\"amount\":\"50\",\"currency\":\"EUR\",\"merchantName\":\"Verify FX\",\"mcc\":\"5812\"}")"
 AUTH_FX_NO="$(echo "$AUTH_FX" | jget authorization_no)"
-http POST "/cards/authorizations/$AUTH_FX_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR2-$RUN\",\"amount\":\"1\",\"transactionAmount\":\"30\",\"transactionCurrency\":\"EUR\",\"releaseRemaining\":true}" >/dev/null
+http POST "/cards/authorizations/$AUTH_FX_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR-FX-$RUN\",\"amount\":\"1\",\"transactionAmount\":\"30\",\"transactionCurrency\":\"EUR\",\"releaseRemaining\":true}" >/dev/null
 assert_eq "交易币种折算后清算金额" "$(dec_sub "$(http GET "/cards/authorizations/$AUTH_FX_NO" | jget captured_amount)" 0)" "33"
 assert_eq "折算清算后总余额" "$(bal "$ACC_A" 1 total_balance)" "$(dec_sub "$FX_BEFORE" 33)"
 DSP_FX="$(http POST /cards/disputes "{\"authorizationNo\":\"$AUTH_FX_NO\",\"processorDisputeId\":\"PD-$RUN\",\"type\":\"CHARGEBACK\",\"amount\":\"10\",\"reason\":\"fraud\",\"idempotencyKey\":\"VERIFY-DSP-$RUN\"}")"
