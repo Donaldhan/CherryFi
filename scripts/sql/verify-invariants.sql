@@ -366,3 +366,39 @@ WHERE q.paid <> COALESCE((
       AND la.owner_id = CAST(q.merchant_id AS CHAR)
       AND la.currency = q.currency AND la.network = q.network
 ), 0);
+
+-- 卡结算：批次净额等式 gross = fee + net
+SELECT 'card_settlement_net_equation' AS check_name, COUNT(*) AS violations
+FROM card_settlement_batch
+WHERE gross_amount <> fee_amount + net_amount;
+
+-- 卡结算：明细合计必须等于批次 gross
+SELECT 'card_settlement_item_total' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT b.id, b.gross_amount, COALESCE(SUM(i.amount), 0) AS item_total
+    FROM card_settlement_batch b
+    LEFT JOIN card_settlement_item i ON i.batch_id = b.id
+    GROUP BY b.id, b.gross_amount
+) t
+WHERE t.item_total <> t.gross_amount;
+
+-- 卡结算：SETTLED 批次必须有 CARD_SETTLEMENT 账务
+SELECT 'card_settlement_settled_without_ledger' AS check_name, COUNT(*) AS violations
+FROM card_settlement_batch b
+WHERE b.status = 'SETTLED'
+  AND NOT EXISTS (
+    SELECT 1 FROM ledger_transaction lt
+    WHERE lt.business_type = 'CARD_SETTLEMENT' AND lt.business_no = b.batch_no
+  );
+
+-- 卡结算：2004 卡组织待结算负债不得出现借方余额
+SELECT 'card_scheme_payable_non_negative' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT la.id,
+           SUM(CASE WHEN le.entry_type = 'CREDIT' THEN le.amount ELSE -le.amount END) AS bal
+    FROM ledger_account la
+    JOIN ledger_entry le ON le.ledger_account_id = la.id
+    WHERE la.subject_id = 2004
+    GROUP BY la.id
+) t
+WHERE t.bal < 0;

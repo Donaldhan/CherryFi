@@ -53,9 +53,14 @@ public class CardController {
     @PostMapping("/authorizations/{authorizationNo}/clearing")
     public Map<String, Object> clearing(@PathVariable String authorizationNo, @RequestBody Map<String, Object> body) {
         boolean releaseRemaining = Boolean.parseBoolean(
-                String.valueOf(body.getOrDefault("releaseRemaining", "true")));
+                String.valueOf(body.getOrDefault("releaseRemaining", "false")));
+        Object transactionAmount = body.get("transactionAmount");
+        Object transactionCurrency = body.get("transactionCurrency");
         return cardService.clearing(authorizationNo, Req.str(body, "processorCode"),
-                Req.str(body, "processorClearingId"), Req.dec(body, "amount"), releaseRemaining);
+                Req.str(body, "processorClearingId"), Req.dec(body, "amount"),
+                transactionAmount == null ? null : new java.math.BigDecimal(String.valueOf(transactionAmount)),
+                transactionCurrency == null ? null : String.valueOf(transactionCurrency),
+                releaseRemaining);
     }
 
     @PostMapping("/authorizations/{authorizationNo}/refunds")

@@ -100,7 +100,7 @@ bash scripts/verify-concurrency.sh || CONC_FAIL=1
 
 echo "== 4. SQL 不变量校验 =="
 SQL_LOG=/tmp/cherryfi-invariants.log
-SQL_EXPECTED_CHECKS=37
+SQL_EXPECTED_CHECKS=41
 if [ "$DB_MODE" = "docker" ]; then
   echo "  执行器: docker compose (mysql 容器)"
   docker compose exec -T -e MYSQL_PWD="$MYSQL_PASSWORD" mysql mysql -u"$MYSQL_USER" --force cherryfi \

@@ -139,6 +139,14 @@ public class ReconciliationService {
                 matchedChecks++;
             }
         }
+        if (all || ReconciliationTaskType.CARD_SETTLEMENT.code().equals(type)) {
+            before = diffs.size();
+            checkCardSettlement(diffs);
+            checks++;
+            if (diffs.size() == before) {
+                matchedChecks++;
+            }
+        }
 
         for (Diff diff : diffs) {
             BigDecimal difference = diff.expected() != null && diff.actual() != null
@@ -519,6 +527,56 @@ public class ReconciliationService {
 
     private String merchantKey(Object merchantId, Object currency, Object network) {
         return merchantId + "|" + currency + "|" + network;
+    }
+
+    /**
+     * 卡结算对账：批次与清算明细、结算分录、币种三个维度勾稽。
+     */
+    private void checkCardSettlement(List<Diff> diffs) {
+        List<Map<String, Object>> missing = jdbc.queryForList(
+                "SELECT b.batch_no, b.currency, b.gross_amount FROM card_settlement_batch b "
+                        + "WHERE b.status = 'SETTLED' AND NOT EXISTS (SELECT 1 FROM ledger_transaction lt "
+                        + "WHERE lt.business_type = 'CARD_SETTLEMENT' AND lt.business_no = b.batch_no)");
+        for (Map<String, Object> row : missing) {
+            diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_WITHOUT_LEDGER.code(),
+                    DifferenceType.CARD_SETTLEMENT_WITHOUT_LEDGER.severity(), "BATCH:" + row.get("batch_no"),
+                    String.valueOf(row.get("currency")), dec(row.get("gross_amount")), BigDecimal.ZERO));
+        }
+        List<Map<String, Object>> items = jdbc.queryForList(
+                "SELECT b.batch_no, b.currency, b.gross_amount, COALESCE(SUM(i.amount), 0) AS item_total "
+                        + "FROM card_settlement_batch b LEFT JOIN card_settlement_item i ON i.batch_id = b.id "
+                        + "GROUP BY b.batch_no, b.currency, b.gross_amount "
+                        + "HAVING COALESCE(SUM(i.amount), 0) <> b.gross_amount");
+        for (Map<String, Object> row : items) {
+            diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_ITEM_MISMATCH.code(),
+                    DifferenceType.CARD_SETTLEMENT_ITEM_MISMATCH.severity(), "BATCH:" + row.get("batch_no"),
+                    String.valueOf(row.get("currency")), dec(row.get("gross_amount")), dec(row.get("item_total"))));
+        }
+        List<Map<String, Object>> amounts = jdbc.queryForList(
+                "SELECT b.batch_no, b.currency, b.gross_amount, COALESCE(SUM(le.amount), 0) AS posted "
+                        + "FROM card_settlement_batch b "
+                        + "LEFT JOIN ledger_transaction lt ON lt.business_type = 'CARD_SETTLEMENT' "
+                        + "  AND lt.business_no = b.batch_no "
+                        + "LEFT JOIN ledger_entry le ON le.transaction_id = lt.id AND le.subject_id = 2004 "
+                        + "  AND le.entry_type = 'DEBIT' "
+                        + "WHERE b.status = 'SETTLED' GROUP BY b.batch_no, b.currency, b.gross_amount "
+                        + "HAVING COALESCE(SUM(le.amount), 0) > 0 AND COALESCE(SUM(le.amount), 0) <> b.gross_amount");
+        for (Map<String, Object> row : amounts) {
+            diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_AMOUNT_MISMATCH.code(),
+                    DifferenceType.CARD_SETTLEMENT_AMOUNT_MISMATCH.severity(), "BATCH:" + row.get("batch_no"),
+                    String.valueOf(row.get("currency")), dec(row.get("gross_amount")), dec(row.get("posted"))));
+        }
+        List<Map<String, Object>> currencies = jdbc.queryForList(
+                "SELECT b.batch_no, b.currency, le.currency AS entry_currency FROM card_settlement_batch b "
+                        + "JOIN ledger_transaction lt ON lt.business_type = 'CARD_SETTLEMENT' "
+                        + "  AND lt.business_no = b.batch_no "
+                        + "JOIN ledger_entry le ON le.transaction_id = lt.id "
+                        + "WHERE b.status = 'SETTLED' AND le.currency <> b.currency");
+        for (Map<String, Object> row : currencies) {
+            diffs.add(new Diff(DifferenceType.CARD_SETTLEMENT_CURRENCY_MISMATCH.code(),
+                    DifferenceType.CARD_SETTLEMENT_CURRENCY_MISMATCH.severity(), "BATCH:" + row.get("batch_no"),
+                    String.valueOf(row.get("currency")), BigDecimal.ONE, BigDecimal.ZERO));
+        }
     }
 
     private void checkUnmatchedExternal(List<Diff> diffs) {

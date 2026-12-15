@@ -6,7 +6,9 @@ package com.cherryfi.common.constant;
 public enum SettlementStatus implements CodedEnum {
 
     CREATED("CREATED"),
-    SETTLED("SETTLED");
+    INSTRUCTED("INSTRUCTED"),
+    SETTLED("SETTLED"),
+    FAILED("FAILED");
 
     private final String code;
 

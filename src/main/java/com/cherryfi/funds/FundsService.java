@@ -213,6 +213,29 @@ public class FundsService {
     }
 
     /**
+     * 平台科目间记账（无用户账户参与），用于卡结算等平台自有资金交割。
+     *
+     * <p>借方科目表示应付/费用的释放，贷方科目表示银行存款等资产的减少。</p>
+     */
+    @Transactional
+    public Map<String, Object> platformPost(String entity, long assetId, BigDecimal amount,
+                                            String debitSubjectCode, String creditSubjectCode,
+                                            String businessType, String businessNo, String idempotencyKey) {
+        if (amount.signum() <= 0) {
+            throw new BizException(ErrorCode.INVALID_AMOUNT, "记账金额必须大于零");
+        }
+        AssetInfo asset = asset(assetId);
+        return ledgerService.post(new PostCommand(businessType, businessNo, BusinessEventType.POST.code(),
+                idempotencyKey + IdempotencyKeyPrefix.LEDGER_SUFFIX, EntryType.DEBIT.code(), entity,
+                asset.code, "平台科目划转 " + amount + " " + asset.code, null,
+                List.of(
+                        new EntryLine(ensurePlatform(debitSubjectCode, entity, asset), asset.code, asset.network,
+                                EntryType.DEBIT.code(), amount, "平台待结算/费用"),
+                        new EntryLine(ensurePlatform(creditSubjectCode, entity, asset), asset.code, asset.network,
+                                EntryType.CREDIT.code(), amount, "平台银行/资产"))));
+    }
+
+    /**
      * 增加资金（入金/退款）。debitSubjectCode 决定借方归属，默认支付渠道应收 1101。
      */
     @Transactional

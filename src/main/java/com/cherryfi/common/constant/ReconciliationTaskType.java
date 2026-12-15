@@ -14,6 +14,7 @@ public enum ReconciliationTaskType implements CodedEnum {
     GL_DETAIL("GL_DETAIL"),
     TRIAL_BALANCE("TRIAL_BALANCE"),
     MERCHANT_PAYABLE("MERCHANT_PAYABLE"),
+    CARD_SETTLEMENT("CARD_SETTLEMENT"),
     ALL("ALL");
 
     private final String code;

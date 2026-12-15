@@ -23,6 +23,9 @@ public enum IdempotencyKeyPrefix implements CodedEnum {
     CARD_RELEASE("CARD-REL:"),
     CARD_REFUND("CARD-REF-LEDGER:"),
     CARD_REVERSAL("CARD-REV:"),
+    CARD_SETTLEMENT("CARD-SETTLE:"),
+    CARD_SETTLEMENT_FEE("CARD-SETTLE-FEE:"),
+    CARD_DISPUTE("CARD-DISPUTE:"),
     CARD_EVENT("EVT:");
 
     /** 账务交易幂等键后缀，由业务幂等键拼接。 */

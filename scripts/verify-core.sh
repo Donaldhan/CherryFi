@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # =====================================================================
 # 核心资金链路端到端验证
-# 覆盖：法币入金 -> 链上充值 Mock -> 链上提币 Mock -> 钱包归集 Mock（含跨币种 Gas）
-#       -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放 -> 内部转账 -> 出金成功/失败
-#       -> 卡授权/清算/退款 -> 对账差异
+# 覆盖：法币入金 -> 链上充值 Mock（USDC/USDT） -> 链上提币 Mock（含手续费收入与跨币种 Gas）
+#       -> 钱包归集 Mock（含跨币种 Gas） -> 冻结 -> 部分扣款 -> 释放 -> 幂等重放
+#       -> 稳定币扫码支付（含商户手续费） -> 资金账户与统一交易账户划转
+#       -> 出金成功/失败 -> 卡授权/清算/结算/退款 -> 10 类对账差异
 # 依赖：应用已启动（默认 http://localhost:8080），curl、python3
 # =====================================================================
 set -uo pipefail
@@ -357,9 +358,22 @@ assert_eq "授权后总余额不变" "$(bal "$ACC_A" 1 total_balance)" "655"
 http POST "/cards/authorizations/$AUTH_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR-$RUN\",\"amount\":\"45\",\"releaseRemaining\":true}" >/dev/null
 assert_eq "清算 45 后总余额" "$(bal "$ACC_A" 1 total_balance)" "610"
 assert_eq "清算后剩余冻结释放" "$(bal "$ACC_A" 1 frozen_balance)" "0"
+assert_eq "清算后 2004 卡组织待结算" "$(ledger_net 2004 USD)" "45"
+
+echo "== 8d. 卡结算批次 -> 指令 -> 完成 =="
+CS_BATCH="$(http POST /cards/settlements "{\"processorCode\":\"PROC1\",\"settlementDate\":\"$(date +%F)\",\"currency\":\"USD\",\"legalEntityId\":1,\"idempotencyKey\":\"VERIFY-CS-$RUN\"}")"
+CS_NO="$(echo "$CS_BATCH" | jget batch_no)"
+assert_eq "卡结算批次总额" "$(dec_sub "$(echo "$CS_BATCH" | jget gross_amount)" 0)" "45"
+assert_eq "卡结算批次状态" "$(echo "$CS_BATCH" | jget status)" "CREATED"
+http POST "/cards/settlements/$CS_NO/instructions" "{}" >/dev/null
+http POST "/cards/settlements/$CS_NO/complete" "{\"externalRef\":\"EXT-CS-$RUN\"}" >/dev/null
+assert_eq "卡结算完成状态" "$(http GET "/cards/settlements/$CS_NO" | jget status)" "SETTLED"
+assert_eq "结算后 2004 卡组织待结算余额" "$(ledger_net 2004 USD)" "0"
+assert_eq "卡结算完成幂等" "$(http POST "/cards/settlements/$CS_NO/complete" "{\"externalRef\":\"EXT-CS-$RUN\"}" | jget status)" "SETTLED"
 
 http POST "/cards/authorizations/$AUTH_NO/refunds" "{\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-CARD-REF-$RUN\"}" >/dev/null
 assert_eq "卡退款 10 后总余额" "$(bal "$ACC_A" 1 total_balance)" "620"
+assert_eq "结算后退款不改变 2004" "$(ledger_net 2004 USD)" "0"
 
 echo "== 8b. 资金账户 -> 统一交易账户 =="
 TRD="$(http POST /accounts "{\"holderType\":\"USER\",\"holderId\":1001,\"accountType\":\"TRADING\",\"legalEntityId\":1,\"assetIds\":[1,8]}" | jget id)"
@@ -449,13 +463,29 @@ assert_eq "扫码支付余额不足错误码" "$(cat "$TMP_BODY" | jget code)" "
 assert_eq "扣款失败后扫码单仍待支付" "$(http GET "/payments/qr/orders/$QR2_NO" | jget status)" "CREATED"
 rm -f "$TMP_BODY"
 
+echo "== 8e. 交易币种折算与拒付追偿 =="
+FX_BEFORE="$(bal "$ACC_A" 1 total_balance)"
+CACC_FX="$(http POST /cards/accounts "{\"userId\":1001,\"accountId\":$ACC_A,\"assetId\":1,\"legalEntityId\":1}" | jget id)"
+CARD_FX="$(http POST /cards "{\"cardAccountId\":$CACC_FX,\"productId\":1}")"
+CARD_FX_NO="$(echo "$CARD_FX" | jget card_no)"
+AUTH_FX="$(http POST /cards/authorizations "{\"processorCode\":\"PROC1\",\"processorTransactionId\":\"PTX2-$RUN\",\"cardNo\":\"$CARD_FX_NO\",\"amount\":\"50\",\"currency\":\"EUR\",\"merchantName\":\"Verify FX\",\"mcc\":\"5812\"}")"
+AUTH_FX_NO="$(echo "$AUTH_FX" | jget authorization_no)"
+http POST "/cards/authorizations/$AUTH_FX_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR2-$RUN\",\"amount\":\"1\",\"transactionAmount\":\"30\",\"transactionCurrency\":\"EUR\",\"releaseRemaining\":true}" >/dev/null
+assert_eq "交易币种折算后清算金额" "$(dec_sub "$(http GET "/cards/authorizations/$AUTH_FX_NO" | jget captured_amount)" 0)" "33"
+assert_eq "折算清算后总余额" "$(bal "$ACC_A" 1 total_balance)" "$(dec_sub "$FX_BEFORE" 33)"
+DSP_FX="$(http POST /cards/disputes "{\"authorizationNo\":\"$AUTH_FX_NO\",\"processorDisputeId\":\"PD-$RUN\",\"type\":\"CHARGEBACK\",\"amount\":\"10\",\"reason\":\"fraud\",\"idempotencyKey\":\"VERIFY-DSP-$RUN\"}")"
+DSP_FX_NO="$(echo "$DSP_FX" | jget dispute_no)"
+http POST "/cards/disputes/$DSP_FX_NO/resolve" "{\"outcome\":\"LOST\"}" >/dev/null
+assert_eq "拒付 LOST 状态" "$(http GET "/cards/disputes/$DSP_FX_NO" | jget status)" "LOST"
+assert_eq "拒付追偿后总余额" "$(bal "$ACC_A" 1 total_balance)" "$(dec_sub "$(dec_sub "$FX_BEFORE" 33)" 10)"
+
 echo "== 9. 全量对账 =="
 TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"ALL\",\"legalEntityId\":1,\"businessDate\":\"2026-12-10\"}")"
 TASK_NO="$(echo "$TASK" | jget task_no)"
 RESULT="$(http POST "/reconciliation/tasks/$TASK_NO/run")"
 assert_eq "对账差异数" "$(echo "$RESULT" | jget difference_count)" "0"
-assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "9"
-assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "9"
+assert_eq "对账检查项数" "$(echo "$RESULT" | jget total_count)" "10"
+assert_eq "对账匹配检查项" "$(echo "$RESULT" | jget matched_count)" "10"
 
 CHAIN_TASK="$(http POST /reconciliation/tasks "{\"taskType\":\"CHAIN\",\"legalEntityId\":1}")"
 CHAIN_TASK_NO="$(echo "$CHAIN_TASK" | jget task_no)"
