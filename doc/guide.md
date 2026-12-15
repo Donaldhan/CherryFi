@@ -191,12 +191,37 @@ com.cherryfi.funds.FundsService.credit
 
 ## 卡结算批次、结算指令、结算完成（净额交割）
 [//]: # (TODO)
-POST/GET	/cards/settlements、.../{batchNo}/instructions、.../{batchNo}/complete	卡结算批次、结算指令、结算完成（净额交割）
 
+### 卡结算批次
+
+[卡批次结算](./卡批次结算.md)
+
+按维度归集未结算清算，生成结算批次与明细。
+费用已在清算阶段按经济实质确认，批次只做汇总与净额：
+净额 = 清算本金 + 处理商费用 + 卡组织费用 − 交换费应收。</p>
+com.cherryfi.card.CardSettlementController.createBatch
+
+### 结算指令
+[卡结算指令](./卡结算指令.md)
+生成结算指令，金额默认取批次净额
+com.cherryfi.card.CardSettlementController.instruct
+
+[卡结算指令单独存在的原因](./卡结算指令单独存在的原因.md)
+**卡结算指令单独存在，是因为“算出应该支付多少钱”和“真正把钱支付出去”是两个不同的业务过程**
+
+
+### 结算完成（净额交割）
+
+[卡完成结算](./卡完成结算.md) 
+确认结算完成：冲销 2004 应付、扣减银行存款 1001，并确认卡组织费用 5003
+com.cherryfi.card.CardSettlementController.complete
+
+**当前的卡结算流程本质上是 Mock 结算：通过内部调用 complete() 模拟银行转账成功，并同步完成本地账务处理**
 
 ## 拒付/争议创建与结案
 [//]: # (TODO)
-POST/GET	/cards/disputes、.../{disputeNo}/resolve	拒付/争议创建与结案
+com.cherryfi.card.CardSettlementController.createDispute
+com.cherryfi.card.CardSettlementController.resolveDispute
 
 
 

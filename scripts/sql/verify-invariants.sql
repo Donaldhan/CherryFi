@@ -445,3 +445,31 @@ FROM (
        OR (la.owner_type = 'USER' AND ls.subject_code NOT IN ('2001', '2003'))
        OR (la.owner_type = 'MERCHANT' AND ls.subject_code <> '2002')
 ) t;
+
+-- 科目方向：ledger_subject.normal_side 必须与 SubjectCode 枚举口径一致（资产/费用借，负债/收入贷）
+SELECT 'subject_normal_side' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT '1001' AS subject_code, 'DEBIT' AS normal_side UNION ALL
+    SELECT '1002', 'DEBIT' UNION ALL
+    SELECT '1101', 'DEBIT' UNION ALL
+    SELECT '1102', 'DEBIT' UNION ALL
+    SELECT '1301', 'DEBIT' UNION ALL
+    SELECT '2001', 'CREDIT' UNION ALL
+    SELECT '2002', 'CREDIT' UNION ALL
+    SELECT '2003', 'CREDIT' UNION ALL
+    SELECT '2004', 'CREDIT' UNION ALL
+    SELECT '2101', 'CREDIT' UNION ALL
+    SELECT '2301', 'CREDIT' UNION ALL
+    SELECT '4001', 'CREDIT' UNION ALL
+    SELECT '4002', 'CREDIT' UNION ALL
+    SELECT '4003', 'CREDIT' UNION ALL
+    SELECT '4004', 'CREDIT' UNION ALL
+    SELECT '4005', 'CREDIT' UNION ALL
+    SELECT '4006', 'CREDIT' UNION ALL
+    SELECT '5001', 'DEBIT' UNION ALL
+    SELECT '5002', 'DEBIT' UNION ALL
+    SELECT '5003', 'DEBIT'
+) expected
+LEFT JOIN ledger_subject ls ON ls.subject_code = expected.subject_code
+WHERE ls.id IS NULL
+   OR ls.normal_side <> expected.normal_side;

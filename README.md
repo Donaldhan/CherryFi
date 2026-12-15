@@ -143,11 +143,13 @@ erDiagram
 
 `SubjectCode` 按持有主体分为三类，明细账户必须与科目归属匹配：平台账户使用用户/商户科目会被直接拒绝（返回 `LEDGER_INVALID`），避免科目归属口径失真。
 
-| 归属 | 科目 | 明细账户开立方式 |
+| 归属 | 科目（正常余额方向） | 明细账户开立方式 |
 | --- | --- | --- |
-| 用户 | `2001` 用户可用资金负债、`2003` 用户冻结资金负债 | 按资金账户开立，账户号 `LA-USER-<accountId>-<assetId>-<科目>` |
-| 商户 | `2002` 商户待结算负债 | 按商户开立，账户号 `LA-MERCHANT-2002-<merchantId>-<实体>-<币种>` |
-| 平台 | `1001` 银行存款、`1002` 链上钱包资产、`1101` 支付渠道应收、`1102` 卡组织应收款、`1301` 平台兑换库存、`2004` 卡组织/处理商待结算负债、`2101` 退款待支付负债、`2301` 兑换清算负债、`4001` 兑换收入、`4002` 提币手续费收入、`4003` 商户收款手续费收入、`4004` 卡交易手续费收入、`4005` 交换费收入、`4006` 卡汇率差价收入、`5001` 支付手续费支出、`5002` 链上网络手续费、`5003` 卡组织及处理商手续费支出 | 按法律实体 + 币种 + 网络开立，账户号 `LA-PLATFORM-<科目>-<实体>-<币种>`，账户类型 `PLATFORM_<科目>` |
+| 用户 | `2001` 用户可用资金负债（贷）、`2003` 用户冻结资金负债（贷） | 按资金账户开立，账户号 `LA-USER-<accountId>-<assetId>-<科目>` |
+| 商户 | `2002` 商户待结算负债（贷） | 按商户开立，账户号 `LA-MERCHANT-2002-<merchantId>-<实体>-<币种>` |
+| 平台 | `1001` 银行存款（借）、`1002` 链上钱包资产（借）、`1101` 支付渠道应收（借）、`1102` 卡组织应收款（借）、`1301` 平台兑换库存（借）、`2004` 卡组织/处理商待结算负债（贷）、`2101` 退款待支付负债（贷）、`2301` 兑换清算负债（贷）、`4001` 兑换收入（贷）、`4002` 提币手续费收入（贷）、`4003` 商户收款手续费收入（贷）、`4004` 卡交易手续费收入（贷）、`4005` 交换费收入（贷）、`4006` 卡汇率差价收入（贷）、`5001` 支付手续费支出（借）、`5002` 链上网络手续费（借）、`5003` 卡组织及处理商手续费支出（借） | 按法律实体 + 币种 + 网络开立，账户号 `LA-PLATFORM-<科目>-<实体>-<币种>`，账户类型 `PLATFORM_<科目>` |
+
+正常余额方向由 `SubjectCode.normalSide()` 提供，与 `ledger_subject.normal_side` 同源：资产与费用类为借方，负债与收入类为贷方。它用于推导余额正负与“确认收入/费用”的分录方向，冲正、退费等反向场景仍需调用方显式指定方向。
 
 `1301` / `2101` / `2301` 已随 V7 建入 `ledger_subject`，当前无业务流程引用，仅作为兑换与退款排队的科目预留；`4006` 由 V14 引入，把卡汇率差价与 `4001` 兑换收入分开，便于按业务线核对收入构成。
 
@@ -535,7 +537,7 @@ bash scripts/run-all.sh
 - `docker`：启动 compose MySQL 并等待容器健康；
 - `local`：不启动容器，直接探活 `MYSQL_URL` 指向的本机实例，自动 `CREATE DATABASE IF NOT EXISTS cherryfi`，端口被占用时拒绝启动。
 
-本机场景可用 `MYSQL_BIN` 指定客户端路径（如 `/opt/homebrew/opt/mysql@5.7/bin/mysql`），用 `APP_PORT` 覆盖应用端口（默认 8080）。SQL 不变量校验会同时检查执行退出码与 46 项检查的完整性，任何一项不满足都会判定验证失败。
+本机场景可用 `MYSQL_BIN` 指定客户端路径（如 `/opt/homebrew/opt/mysql@5.7/bin/mysql`），用 `APP_PORT` 覆盖应用端口（默认 8080）。SQL 不变量校验会同时检查执行退出码与 47 项检查的完整性，任何一项不满足都会判定验证失败。
 
 ### 6.4 常量字典
 
@@ -543,9 +545,9 @@ bash scripts/run-all.sh
 
 | 枚举 / 常量类 | 用途 | 关键取值 |
 |---|---|---|
-| `SubjectCode` | 会计科目（内置用户/商户/平台归属） | 用户：2001 用户可用负债、2003 用户冻结负债；商户：2002 商户待结算；平台：1001 银行存款、1002 链上钱包资产、1101 支付渠道应收、1102 卡组织应收款、1301 平台兑换库存、2004 卡组织待结算、2101 退款待支付负债、2301 兑换清算负债、4001 兑换收入、4002 提币手续费收入、4003 商户收款手续费收入、4004 卡交易手续费收入、4005 交换费收入、4006 卡汇率差价收入、5001 支付手续费支出、5002 链上网络手续费、5003 卡组织及处理商手续费支出 |
+| `SubjectCode` | 会计科目（内置归属与正常余额方向） | 用户：2001 用户可用负债、2003 用户冻结负债；商户：2002 商户待结算；平台：1001 银行存款、1002 链上钱包资产、1101 支付渠道应收、1102 卡组织应收款、1301 平台兑换库存、2004 卡组织待结算、2101 退款待支付负债、2301 兑换清算负债、4001 兑换收入、4002 提币手续费收入、4003 商户收款手续费收入、4004 卡交易手续费收入、4005 交换费收入、4006 卡汇率差价收入、5001 支付手续费支出、5002 链上网络手续费、5003 卡组织及处理商手续费支出；资产/费用记借方，负债/收入记贷方 |
 | `EntryType` | 借贷方向 | DEBIT / CREDIT |
-| `CardFeeType` | 卡清算费用类型 | CARDHOLDER_FEE（用户→平台，4004）、FX_SPREAD（用户→平台，4006）、PROCESSOR_FEE / SCHEME_FEE（平台→处理商/卡组织，5003）、INTERCHANGE（卡组织→平台，4005）；枚举内置承担方、收取方、科目与分录方向 |
+| `CardFeeType` | 卡清算费用类型 | CARDHOLDER_FEE（用户→平台，4004）、FX_SPREAD（用户→平台，4006）、PROCESSOR_FEE / SCHEME_FEE（平台→处理商/卡组织，5003）、INTERCHANGE（卡组织→平台，4005）；枚举内置承担方、收取方与科目，分录方向由科目正常余额方向推导 |
 | `BusinessType` | 业务类型 | CHAIN_DEPOSIT、CHAIN_WITHDRAWAL、CHAIN_WITHDRAWAL_GAS、CHAIN_SWEEP_GAS、INTERNAL_TRANSFER、FUNDING_TO_TRADING、TRADING_TO_FUNDING、QR_PAYMENT、CARD_AUTHORIZATION、CARD_CLEARING、CARD_REFUND、CARD_SETTLEMENT、CARD_DISPUTE、PAYMENT_DEPOSIT、PAYMENT_WITHDRAWAL、PAYMENT_REFUND |
 | `BusinessEventType` / `OperationType` | 账务事件 / 资金操作 | HOLD、RELEASE、COMMIT、POST、GAS_FEE；HOLD、RELEASE、COMMIT、CREDIT、DEBIT、TRANSFER、REVERSAL |
 | `HoldStatus` / `WithdrawalStatus` | 冻结单 / 提币单状态 | ACTIVE、PARTIALLY_RELEASED、RELEASED、PARTIALLY_CONSUMED、CONSUMED；FROZEN、BROADCASTED、CONFIRMED、FAILED |
@@ -584,7 +586,7 @@ mysql -h127.0.0.1 -P3306 -uroot -proot cherryfi < scripts/sql/verify-invariants.
 - 卡结算净额口径：`净额 = 清算本金 + 处理商费用 + 卡组织费用 − 交换费`，结算完成同时冲销 `2004` 与 `1102`；
 - 全量对账执行 10 类检查、差异数为 0，`CHAIN` / `GL_DETAIL` / `TRIAL_BALANCE` / `MERCHANT_PAYABLE` / `CARD_SETTLEMENT` 差异均为 0，未知对账类型被拒绝；
 - 并发扣款不超扣、不出现负余额；
-- SQL 层 46 项不变量全部为 0（含手续费/Gas/扫码支付/卡清算费用科目映射、结算净额等式与科目归属校验）。
+- SQL 层 47 项不变量全部为 0（含手续费/Gas/扫码支付/卡清算费用科目映射、结算净额等式、科目归属与科目方向校验）。
 
 链上充值示例：
 

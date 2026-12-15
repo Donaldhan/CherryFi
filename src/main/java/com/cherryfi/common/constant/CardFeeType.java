@@ -14,11 +14,11 @@ package com.cherryfi.common.constant;
  */
 public enum CardFeeType implements CodedEnum {
 
-    CARDHOLDER_FEE("CARDHOLDER_FEE", "USER", "PLATFORM", SubjectCode.CARD_TRANSACTION_FEE_REVENUE.code(), Source.USER_HOLD),
-    FX_SPREAD("FX_SPREAD", "USER", "PLATFORM", SubjectCode.CARD_FX_SPREAD_REVENUE.code(), Source.USER_HOLD),
-    PROCESSOR_FEE("PROCESSOR_FEE", "PLATFORM", "PROCESSOR", SubjectCode.CARD_SCHEME_FEE_EXPENSE.code(), Source.PLATFORM_EXPENSE),
-    SCHEME_FEE("SCHEME_FEE", "PLATFORM", "SCHEME", SubjectCode.CARD_SCHEME_FEE_EXPENSE.code(), Source.PLATFORM_EXPENSE),
-    INTERCHANGE("INTERCHANGE", "SCHEME", "PLATFORM", SubjectCode.INTERCHANGE_REVENUE.code(), Source.SCHEME_RECEIVABLE);
+    CARDHOLDER_FEE("CARDHOLDER_FEE", "USER", "PLATFORM", SubjectCode.CARD_TRANSACTION_FEE_REVENUE, Source.USER_HOLD),
+    FX_SPREAD("FX_SPREAD", "USER", "PLATFORM", SubjectCode.CARD_FX_SPREAD_REVENUE, Source.USER_HOLD),
+    PROCESSOR_FEE("PROCESSOR_FEE", "PLATFORM", "PROCESSOR", SubjectCode.CARD_SCHEME_FEE_EXPENSE, Source.PLATFORM_EXPENSE),
+    SCHEME_FEE("SCHEME_FEE", "PLATFORM", "SCHEME", SubjectCode.CARD_SCHEME_FEE_EXPENSE, Source.PLATFORM_EXPENSE),
+    INTERCHANGE("INTERCHANGE", "SCHEME", "PLATFORM", SubjectCode.INTERCHANGE_REVENUE, Source.SCHEME_RECEIVABLE);
 
     /** 费用资金的账务来源，决定清算时的分录方向。 */
     public enum Source {
@@ -30,14 +30,14 @@ public enum CardFeeType implements CodedEnum {
     private final String code;
     private final String payer;
     private final String bearer;
-    private final String subjectCode;
+    private final SubjectCode subject;
     private final Source source;
 
-    CardFeeType(String code, String payer, String bearer, String subjectCode, Source source) {
+    CardFeeType(String code, String payer, String bearer, SubjectCode subject, Source source) {
         this.code = code;
         this.payer = payer;
         this.bearer = bearer;
-        this.subjectCode = subjectCode;
+        this.subject = subject;
         this.source = source;
     }
 
@@ -55,7 +55,11 @@ public enum CardFeeType implements CodedEnum {
     }
 
     public String subjectCode() {
-        return subjectCode;
+        return subject.code();
+    }
+
+    public SubjectCode subject() {
+        return subject;
     }
 
     public Source source() {
@@ -63,10 +67,13 @@ public enum CardFeeType implements CodedEnum {
     }
 
     /**
-     * 该费用科目在清算分录中的方向：平台承担的费用记借方，其余收入/应收记贷方。
+     * 该费用科目在清算分录中的方向：直接取科目正常余额方向，费用类记借方、收入/应收记贷方。
+     *
+     * <p>当前 5 类费用都是“增加该科目”，所以正常方向即分录方向；将来若做费用冲正或退费，
+     * 必须由调用方显式指定反向，不能复用本方法。</p>
      */
     public String direction() {
-        return source == Source.PLATFORM_EXPENSE ? EntryType.DEBIT.code() : EntryType.CREDIT.code();
+        return subject.normalSide().code();
     }
 
     /**
