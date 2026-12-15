@@ -367,7 +367,7 @@ public class FundsService {
      *
      * <p>账务为 {@code 借 2001 用户可用负债(amount) / 贷 2002 商户待结算(净额) /
      * 贷 4003 商户收款手续费收入(fee)}。商户待结算按商户独立开立 2002 明细账户，
-     * 避免与卡清算共用的平台 2002 科目混账，便于按商户核对应结未结。</p>
+     * 与卡清算使用的平台 2004 卡组织待结算分开，便于按商户核对应结未结。</p>
      */
     @Transactional
     public Map<String, Object> merchantCollect(long payerAccountId, long assetId, long merchantId,
@@ -603,10 +603,20 @@ public class FundsService {
                 SubjectCode.USER_FROZEN_LIABILITY.code(), entity, asset.code, asset.network, LedgerAccountType.USER_FROZEN_LIABILITY.code());
     }
 
+    /**
+     * 开立平台明细账户。
+     *
+     * <p>平台账户只能持有平台科目：用户科目 2001/2003 与商户科目 2002 必须按用户/商户维度开立，
+     * 混入平台账户会让科目归属口径失真，因此这里直接拒绝。</p>
+     */
     private String ensurePlatform(String subjectCode, String entity, AssetInfo asset) {
-        String accountNo = ledgerService.platformAccountNo(subjectCode, entity, asset.code, asset.network);
-        return ledgerService.ensureAccount(accountNo, HolderType.PLATFORM.code(), HolderType.PLATFORM.code(), subjectCode, entity,
-                asset.code, asset.network, LedgerAccountType.PLATFORM_PREFIX + subjectCode);
+        SubjectCode subject = SubjectCode.of(subjectCode);
+        if (subject == null || !subject.isPlatform()) {
+            throw new BizException(ErrorCode.LEDGER_INVALID, "平台账户不能使用非平台科目: " + subjectCode);
+        }
+        String accountNo = ledgerService.platformAccountNo(subject.code(), entity, asset.code, asset.network);
+        return ledgerService.ensureAccount(accountNo, HolderType.PLATFORM.code(), HolderType.PLATFORM.code(), subject.code(), entity,
+                asset.code, asset.network, LedgerAccountType.platform(subject));
     }
 
     private Map<String, Object> findOperation(String idempotencyKey) {

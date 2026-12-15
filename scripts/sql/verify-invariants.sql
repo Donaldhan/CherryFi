@@ -417,7 +417,7 @@ WHERE fee_amount <= 0;
 SELECT 'card_fee_subject_mapping' AS check_name, COUNT(*) AS violations
 FROM card_clearing_fee
 WHERE (fee_type = 'CARDHOLDER_FEE' AND subject_code <> '4004')
-   OR (fee_type = 'FX_SPREAD' AND subject_code <> '4001')
+   OR (fee_type = 'FX_SPREAD' AND subject_code <> '4006')
    OR (fee_type IN ('PROCESSOR_FEE', 'SCHEME_FEE') AND subject_code <> '5003')
    OR (fee_type = 'INTERCHANGE' AND subject_code <> '4005');
 
@@ -432,3 +432,16 @@ FROM (
     GROUP BY la.id
 ) t
 WHERE t.bal < 0;
+
+-- 科目归属：平台账户只能挂平台科目，用户账户只能挂 2001/2003，商户账户只能挂 2002
+SELECT 'account_subject_scope' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT la.id
+    FROM ledger_account la
+    JOIN ledger_subject ls ON ls.id = la.subject_id
+    WHERE (la.owner_type = 'PLATFORM'
+           AND ls.subject_code NOT IN ('1001', '1002', '1101', '1102', '1301', '2004', '2101', '2301',
+                                       '4001', '4002', '4003', '4004', '4005', '4006', '5001', '5002', '5003'))
+       OR (la.owner_type = 'USER' AND ls.subject_code NOT IN ('2001', '2003'))
+       OR (la.owner_type = 'MERCHANT' AND ls.subject_code <> '2002')
+) t;

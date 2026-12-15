@@ -374,15 +374,16 @@ assert_eq "未知费用类型被拒绝(HTTP)" "$CODE" "400"
 assert_eq "未知费用类型错误码" "$(cat "$TMP_BODY" | jget code)" "CARD_FEE_TYPE_INVALID"
 rm -f "$TMP_BODY"
 
-# 第二笔清算：本金 24 + 处理商 0.2 + 卡组织 0.1 + 交换费 0.3，释放剩余冻结
-http POST "/cards/authorizations/$AUTH_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR2-$RUN\",\"amount\":\"24\",\"releaseRemaining\":true,\"fees\":[{\"type\":\"PROCESSOR_FEE\",\"amount\":\"0.2\"},{\"type\":\"SCHEME_FEE\",\"amount\":\"0.1\"},{\"type\":\"INTERCHANGE\",\"amount\":\"0.3\"}]}" >/dev/null
-assert_eq "清算2 后总余额" "$(bal "$ACC_A" 1 total_balance)" "610"
+# 第二笔清算：本金 24 + 处理商 0.2 + 卡组织 0.1 + 交换费 0.3 + 汇率差 0.5（用户承担），释放剩余冻结
+http POST "/cards/authorizations/$AUTH_NO/clearing" "{\"processorCode\":\"PROC1\",\"processorClearingId\":\"CLR2-$RUN\",\"amount\":\"24\",\"releaseRemaining\":true,\"fees\":[{\"type\":\"PROCESSOR_FEE\",\"amount\":\"0.2\"},{\"type\":\"SCHEME_FEE\",\"amount\":\"0.1\"},{\"type\":\"INTERCHANGE\",\"amount\":\"0.3\"},{\"type\":\"FX_SPREAD\",\"amount\":\"0.5\"}]}" >/dev/null
+assert_eq "清算2 后总余额" "$(bal "$ACC_A" 1 total_balance)" "609.5"
 assert_eq "清算2 后剩余冻结释放" "$(bal "$ACC_A" 1 frozen_balance)" "0"
 assert_eq "累计清算本金" "$(dec_sub "$(http GET "/cards/authorizations/$AUTH_NO" | jget captured_amount)" 0)" "44"
 assert_eq "清算后 2004 卡组织待结算（本金+平台费用）" "$(ledger_net 2004 USD)" "44.3"
 assert_eq "清算后 5003 卡组织及处理商手续费支出" "$(ledger_net 5003 USD)" "0.3"
 assert_eq "清算后 1102 卡组织应收款" "$(ledger_net 1102 USD)" "0.3"
 assert_eq "清算后 4005 交换费收入" "$(ledger_net 4005 USD)" "0.3"
+assert_eq "清算后 4006 卡汇率差价收入" "$(ledger_net 4006 USD)" "0.5"
 
 echo "== 8d. 卡结算批次 -> 指令 -> 完成（净额 = 本金 + 平台费用 - 交换费）=="
 CS_BATCH="$(http POST /cards/settlements "{\"processorCode\":\"PROC1\",\"settlementDate\":\"$(date +%F)\",\"currency\":\"USD\",\"legalEntityId\":1,\"idempotencyKey\":\"VERIFY-CS-$RUN\"}")"
@@ -401,7 +402,7 @@ assert_eq "结算后 1102 卡组织应收款归零" "$(ledger_net 1102 USD)" "0"
 assert_eq "卡结算完成幂等" "$(http POST "/cards/settlements/$CS_NO/complete" "{\"externalRef\":\"EXT-CS-$RUN\"}" | jget status)" "SETTLED"
 
 http POST "/cards/authorizations/$AUTH_NO/refunds" "{\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-CARD-REF-$RUN\"}" >/dev/null
-assert_eq "卡退款 10 后总余额" "$(bal "$ACC_A" 1 total_balance)" "620"
+assert_eq "卡退款 10 后总余额" "$(bal "$ACC_A" 1 total_balance)" "619.5"
 assert_eq "结算后退款不改变 2004" "$(ledger_net 2004 USD)" "0"
 
 echo "== 8b. 资金账户 -> 统一交易账户 =="
@@ -413,18 +414,18 @@ assert_eq "交易账户初始余额" "$(bal "$TRD" 1 total_balance)" "0"
 FTT_BODY="{\"fromAccountId\":$ACC_A,\"toAccountId\":$TRD,\"assetId\":1,\"amount\":\"100\",\"idempotencyKey\":\"VERIFY-FTT-$RUN\"}"
 FTT="$(http POST /funds/funding-to-trading "$FTT_BODY")"
 FTT_BIZ="$(echo "$FTT" | jget businessNo)"
-assert_eq "转入后资金账户余额" "$(bal "$ACC_A" 1 available_balance)" "520"
+assert_eq "转入后资金账户余额" "$(bal "$ACC_A" 1 available_balance)" "519.5"
 assert_eq "转入后交易账户余额" "$(bal "$TRD" 1 available_balance)" "100"
 assert_eq "交易账户汇总类型" "$(http GET "/accounts/$TRD/trading-summary" | jget accountType)" "TRADING"
-assert_eq "划转后两账户总额" "$(python3 -c 'import sys, decimal; print(decimal.Decimal(sys.argv[1]) + decimal.Decimal(sys.argv[2]))' "$(bal "$ACC_A" 1 total_balance)" "$(bal "$TRD" 1 total_balance)")" "620"
+assert_eq "划转后两账户总额" "$(python3 -c 'import sys, decimal; print(decimal.Decimal(sys.argv[1]) + decimal.Decimal(sys.argv[2]))' "$(bal "$ACC_A" 1 total_balance)" "$(bal "$TRD" 1 total_balance)")" "619.5"
 
 REPLAY_FTT="$(http POST /funds/funding-to-trading "$FTT_BODY")"
 assert_eq "重复划转返回同一业务号" "$(echo "$REPLAY_FTT" | jget business_no)" "$FTT_BIZ"
-assert_eq "重复划转不重复扣款" "$(bal "$ACC_A" 1 available_balance)" "520"
+assert_eq "重复划转不重复扣款" "$(bal "$ACC_A" 1 available_balance)" "519.5"
 
 http POST /funds/trading-to-funding "{\"fromAccountId\":$TRD,\"toAccountId\":$ACC_A,\"assetId\":1,\"amount\":\"40\",\"idempotencyKey\":\"VERIFY-TTF-$RUN\"}" >/dev/null
 assert_eq "转回后交易账户余额" "$(bal "$TRD" 1 available_balance)" "60"
-assert_eq "转回后资金账户余额" "$(bal "$ACC_A" 1 available_balance)" "560"
+assert_eq "转回后资金账户余额" "$(bal "$ACC_A" 1 available_balance)" "559.5"
 
 TMP_BODY="$(mktemp)"
 CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/funding-to-trading" \
@@ -444,6 +445,13 @@ CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/fun
   -d "{\"fromAccountId\":$ACC_A,\"toAccountId\":$TRD,\"assetId\":8,\"amount\":\"10\",\"idempotencyKey\":\"VERIFY-FTT-ASSET-$RUN\"}")"
 assert_eq "未开通资产划转被拒绝(HTTP)" "$CODE" "400"
 assert_eq "未开通资产错误码" "$(cat "$TMP_BODY" | jget code)" "ASSET_NOT_OPEN"
+
+CODE="$(curl -sS -m 15 -o "$TMP_BODY" -w '%{http_code}' -X POST "$BASE/funds/debits" \
+  -H 'Content-Type: application/json' \
+  -d "{\"accountId\":$ACC_A,\"assetId\":1,\"amount\":\"1\",\"businessType\":\"VERIFY_SCOPE\",\"businessNo\":\"VS-$RUN\",\"idempotencyKey\":\"VERIFY-SCOPE-$RUN\",\"creditSubjectCode\":\"2001\"}")"
+assert_eq "平台账户使用用户科目被拒绝(HTTP)" "$CODE" "400"
+assert_eq "科目归属错误码" "$(cat "$TMP_BODY" | jget code)" "LEDGER_INVALID"
+assert_eq "科目归属拒绝后余额不变" "$(bal "$ACC_A" 1 available_balance)" "559.5"
 rm -f "$TMP_BODY"
 
 echo "== 8c. USDT 扫码支付（平台内余额，支持 USDT/USDC）=="

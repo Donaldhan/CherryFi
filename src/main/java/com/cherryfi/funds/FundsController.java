@@ -45,7 +45,7 @@ public class FundsController {
     @PostMapping("/holds/{holdNo}/commit")
     public Map<String, Object> commit(@PathVariable String holdNo, @RequestBody Map<String, Object> body) {
         return fundsService.commit(holdNo, Req.dec(body, "amount"), Req.str(body, "idempotencyKey"),
-                Req.strOr(body, "creditSubjectCode", SubjectCode.MERCHANT_PAYABLE.code()));
+                Req.strOr(body, "creditSubjectCode", SubjectCode.BANK_DEPOSIT.code()));
     }
 
     @PostMapping("/credits")
@@ -69,7 +69,7 @@ public class FundsController {
                 Req.str(body, "businessType"),
                 Req.str(body, "businessNo"),
                 Req.str(body, "idempotencyKey"),
-                Req.strOr(body, "creditSubjectCode", SubjectCode.MERCHANT_PAYABLE.code()));
+                Req.strOr(body, "creditSubjectCode", SubjectCode.BANK_DEPOSIT.code()));
     }
 
     @PostMapping("/transfers")

@@ -55,7 +55,7 @@ CODES="$(mktemp)"
 for i in $(seq 1 "$REQUESTS"); do
   curl -sS -m 20 -o /dev/null -w '%{http_code}\n' -X POST "$BASE/funds/debits" \
     -H 'Content-Type: application/json' \
-    -d "{\"accountId\":$ACC,\"assetId\":1,\"amount\":\"$UNIT_AMOUNT\",\"businessType\":\"VERIFY_CONC_DEBIT\",\"businessNo\":\"VCDB-$RUN-$i\",\"idempotencyKey\":\"VERIFY-CONC-DEBIT-$RUN-$i\",\"creditSubjectCode\":\"2002\"}" \
+    -d "{\"accountId\":$ACC,\"assetId\":1,\"amount\":\"$UNIT_AMOUNT\",\"businessType\":\"VERIFY_CONC_DEBIT\",\"businessNo\":\"VCDB-$RUN-$i\",\"idempotencyKey\":\"VERIFY-CONC-DEBIT-$RUN-$i\",\"creditSubjectCode\":\"1001\"}" \
     >> "$CODES" &
   if [ $((i % PARALLEL)) -eq 0 ]; then
     wait
