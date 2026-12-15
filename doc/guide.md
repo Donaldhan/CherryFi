@@ -152,7 +152,7 @@ com.cherryfi.funds.FundsService.hold
 
 [卡授权](./卡授权.md)
 
-# 撤销授权
+## 撤销授权
 
 授权撤销：释放全部剩余冻结
 [卡取消授权](./卡取消授权.md)   
@@ -160,35 +160,48 @@ com.cherryfi.card.CardController.reversal
 com.cherryfi.funds.FundsService.release
 
 
-# 清算
+## 清算
 
 
 [卡清算](./卡清算.md)  
 
-清算：消耗冻结资金，可按需释放剩余冻结金额；交易币种与账单币种不一致时按汇率折算
+清算：消耗冻结资金、按费用承担方拆分记账，可按需释放剩余冻结金额。
+    
+
+ * 账单币种金额为清算本金（应付卡组织），交易币种与账单币种不一致时按汇率折算。
+ * 费用按承担方分别处理：持卡人承担的费用与本金一起消耗冻结资金并确认收入；
+ * 平台承担的处理商/卡组织费用确认 5003 支出并计入 2004 应付；交换费确认 1102 应收与 4005 收入
+
 com.cherryfi.card.CardController.clearing
 com.cherryfi.card.CardService.clearing(java.lang.String, java.lang.String, java.lang.String, java.math.BigDecimal, boolean)
 
-com.cherryfi.funds.FundsService.commit
+com.cherryfi.card.CardService.feeLedgerLines
+com.cherryfi.funds.FundsService.commitWithFee   
 com.cherryfi.funds.FundsService.release
 
 
 
-# 退款
+## 退款
+
+[卡退款](./卡退款.md)
 
 卡退款：向用户可用余额回补资金，累计退款不得超过已清算金额。
+com.cherryfi.card.CardService.refund(java.lang.String, java.math.BigDecimal, java.lang.String, java.lang.String)
+com.cherryfi.funds.FundsService.credit
+
+## 卡结算批次、结算指令、结算完成（净额交割）
+[//]: # (TODO)
+POST/GET	/cards/settlements、.../{batchNo}/instructions、.../{batchNo}/complete	卡结算批次、结算指令、结算完成（净额交割）
+
+
+## 拒付/争议创建与结案
+[//]: # (TODO)
+POST/GET	/cards/disputes、.../{disputeNo}/resolve	拒付/争议创建与结案
 
 
 
-
-# 结算
-
-
-
+# 对账
 
 [//]: # (TODO)
-/cards/authorizations、.../clearing、.../refunds、.../reversal	
-
-
 
 
