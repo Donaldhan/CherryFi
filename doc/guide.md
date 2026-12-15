@@ -19,7 +19,14 @@ com.cherryfi.funds.FundsService.credit
 
 ### 归集
 
-[//]: # (TODO)
+[归集](./归集.md)   
+
+模拟一笔平台自有地址之间的链上归集（如充值地址 → 热钱包）。
+归集本金不改变客户负债与 1002 链上钱包资产总额，因此不记账；但 Gas 由平台自付，
+归集 ERC20/TRC20 时消耗的是链原生币（如 ETH），需要跨币种单独记为费用：
+借 5002 链上网络手续费 / 贷 1002 链上钱包资产（gas 资产）
+
+com.cherryfi.custody.CustodyController.sweep
 
 
 ## 模拟入金
@@ -96,7 +103,19 @@ com.cherryfi.funds.FundsService.commitWithFee
 
 # 二维码支付
 
-[//]: # (TODO)
+[二维码支付](./二维码支付.md)  
+/payments/qr/orders、/payments/qr/orders/{qrNo}/pay
+创建稳定币收款码、扫码支付
+
+
+
+扫码支付：扣减付款账户可用余额，确认商户待结算负债并确认平台手续费收入
+com.cherryfi.payment.QrPaymentService.pay
+
+
+com.cherryfi.funds.FundsService.merchantCollect
+com.cherryfi.funds.FundsService.merchantCollect
+
 
 
 # 退款
@@ -108,9 +127,26 @@ com.cherryfi.payment.PaymentController.refund
 com.cherryfi.payment.PaymentService.refund
 com.cherryfi.funds.FundsService.debit
 
+
+# 冲正
+冲正：生成反向分录的新交易，原交易标记 REVERSED，历史分录不修改
+/ledger/transactions/{transactionNo}/reverse
+com.cherryfi.ledger.LedgerController.reverse
+com.cherryfi.ledger.LedgerService.reverse
+
+
+
 # 发卡
 
+/cards/accounts、/cards
+com.cherryfi.card.CardService.createCardAccount
+com.cherryfi.card.CardController.createCard
+
+
+## 授权、清算、退款、撤销
+
 [//]: # (TODO)
+/cards/authorizations、.../clearing、.../refunds、.../reversal	
 
 
 
