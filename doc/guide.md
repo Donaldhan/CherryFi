@@ -13,12 +13,12 @@
 确认入金：/payments/{paymentNo}/confirm，实际业务与入账一致；
 com.cherryfi.funds.FundsService.credit
 
-[法币入金](./法币入金.md)
+[法币入金](法币/法币入金.md)
 
 ## 链上充值
 模拟链上入金：/custody/deposits/mock
 
-[链上充值链路](./链上充值链路.md)
+[链上充值链路](充值提币/链上充值链路.md)
 
 ### 归集
 
@@ -73,7 +73,7 @@ com.cherryfi.funds.FundsController.release
 
 ## 法币出金
 
-[法币出金](./法币出金.md)
+[法币出金](法币/法币出金.md)
 创建出金订单，冻结资金
 /payments/withdrawals
 com.cherryfi.funds.FundsService.hold
@@ -90,7 +90,7 @@ com.cherryfi.funds.FundsService.release
 
 
 ## 链上提币
-[链上提币](./链上提币)
+[链上提币](充值提币/链上提币.md)
 
 创建链上提币单（冻结 amount + fee；可选 gasAssetId/gasFeeAmount）
 /custody/withdrawals
@@ -153,12 +153,12 @@ com.cherryfi.card.CardController.createCard
 com.cherryfi.card.CardController.authorize
 com.cherryfi.funds.FundsService.hold
 
-[卡授权](./卡授权.md)
+[卡授权](卡业务/卡授权.md)
 
 ## 撤销授权
 
 授权撤销：释放全部剩余冻结
-[卡取消授权](./卡取消授权.md)   
+[卡取消授权](卡业务/卡取消授权.md)   
 com.cherryfi.card.CardController.reversal
 com.cherryfi.funds.FundsService.release
 
@@ -166,7 +166,7 @@ com.cherryfi.funds.FundsService.release
 ## 清算
 
 
-[卡清算](./卡清算.md)  
+[卡清算](卡业务/卡清算.md)  
 
 清算：消耗冻结资金、按费用承担方拆分记账，可按需释放剩余冻结金额。
     
@@ -186,7 +186,7 @@ com.cherryfi.funds.FundsService.release
 
 ## 退款
 
-[卡退款](./卡退款.md)
+[卡退款](卡业务/卡退款.md)
 
 卡退款：向用户可用余额回补资金，累计退款不得超过已清算金额。
 com.cherryfi.card.CardService.refund(java.lang.String, java.math.BigDecimal, java.lang.String, java.lang.String)
@@ -196,7 +196,7 @@ com.cherryfi.funds.FundsService.credit
 
 ### 卡结算批次
 
-[卡批次结算](./卡批次结算.md)
+[卡批次结算](卡业务/卡批次结算.md)
 
 按维度归集未结算清算，生成结算批次与明细。
 费用已在清算阶段按经济实质确认，批次只做汇总与净额：
@@ -204,17 +204,17 @@ com.cherryfi.funds.FundsService.credit
 com.cherryfi.card.CardSettlementController.createBatch
 
 ### 结算指令
-[卡结算指令](./卡结算指令.md)
+[卡结算指令](卡业务/卡结算指令.md)
 生成结算指令，金额默认取批次净额
 com.cherryfi.card.CardSettlementController.instruct
 
-[卡结算指令单独存在的原因](./卡结算指令单独存在的原因.md)
+[卡结算指令单独存在的原因](卡业务/卡结算指令单独存在的原因.md)
 **卡结算指令单独存在，是因为“算出应该支付多少钱”和“真正把钱支付出去”是两个不同的业务过程**
 
 
 ### 结算完成（净额交割）
 
-[卡完成结算](./卡完成结算.md) 
+[卡完成结算](卡业务/卡完成结算.md) 
 确认结算完成：冲销 2004 应付、扣减银行存款 1001，并确认卡组织费用 5003
 com.cherryfi.card.CardSettlementController.complete
 
@@ -250,60 +250,60 @@ com.cherryfi.treasury.TreasuryController.completeSettlement
 
 # 对账
 
-[//]: # (TODO)
-
+[当前对账存在的问题](对账/当前对账存在的问题.md)  
+[海量及实时业务系统下如何对账](对账/海量及实时业务系统下如何对账.md)   
 com.cherryfi.reconciliation.ReconciliationController.create
 com.cherryfi.reconciliation.ReconciliationController.run
 
 
 ## 明细账余额快照与分录汇总核对
 com.cherryfi.reconciliation.ReconciliationService.checkLedgerBalance
-[对账-账本余额](./对账-账本余额.md) 
+[对账-账本余额](对账/对账-账本余额.md) 
 
 ##  已过账交易与分录存在性核对
 com.cherryfi.reconciliation.ReconciliationService.checkTransactionEntry
 
-[已过账交易与分录存在性核对](./对账-已过账交易与分录存在性核对.md)  
+[已过账交易与分录存在性核对](对账/对账-已过账交易与分录存在性核对.md)  
 
 ## 资金账户余额与用户负债科目核对
 
 com.cherryfi.reconciliation.ReconciliationService.checkAccountLedger
-[对账-资金账户余额与用户负债科目核对](./对账-资金账户余额与用户负债科目核对.md)  
+[对账-资金账户余额与用户负债科目核对](对账/对账-资金账户余额与用户负债科目核对.md)  
 
 
 ## 业务单据与账务分录一致性核对
 com.cherryfi.reconciliation.ReconciliationService#checkBusinessLedger
-[](./对账-业务单据与账务分录一致性核对.md)  
+[](对账/对账-业务单据与账务分录一致性核对.md)  
 
 
 ##  外部银行流水匹配核对
 com.cherryfi.reconciliation.ReconciliationService.checkUnmatchedExternal
-[外部银行流水匹配核对](./对账-外部银行流水匹配核对.md)
+[外部银行流水匹配核对](对账/对账-外部银行流水匹配核对.md)
 
 
 ## 链上地址余额与链上钱包资产核对
 
 com.cherryfi.reconciliation.ReconciliationService.checkChainBalance
-[链上地址余额与链上钱包资产核对](./对账-链上地址余额与链上钱包资产核对.md)
+[链上地址余额与链上钱包资产核对](对账/对账-链上地址余额与链上钱包资产核对.md)
 
 ## 总账与明细账勾稽核对
 
 com.cherryfi.reconciliation.ReconciliationService.checkGeneralLedger
-[总账与明细账勾稽核对](./对账-总账与明细账勾稽核对.md)
+[总账与明细账勾稽核对](对账/对账-总账与明细账勾稽核对.md)
 
 
 ## 借贷发生额试算平衡核对
 com.cherryfi.reconciliation.ReconciliationService.checkTrialBalance
-[借贷发生额试算平衡核对](./对账-借贷发生额试算平衡核对.md)
+[借贷发生额试算平衡核对](对账/对账-借贷发生额试算平衡核对.md)
 
 ## 商户待结算负债与扫码收款核对
 com.cherryfi.reconciliation.ReconciliationService.checkMerchantPayable
-[商户待结算负债与扫码收款核对](./对账-商户待结算负债与扫码收款核对.md)
+[商户待结算负债与扫码收款核对](对账/对账-商户待结算负债与扫码收款核对.md)
 
 
 ## 卡清算费用与结算批次勾稽核对
 com.cherryfi.reconciliation.ReconciliationService.checkCardSettlement
-[卡清算费用与结算批次勾稽核对](./对账-卡清算费用与结算批次勾稽核对.md)
+[卡清算费用与结算批次勾稽核对](对账/对账-卡清算费用与结算批次勾稽核对.md)
 
 
 
