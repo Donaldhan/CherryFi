@@ -220,11 +220,29 @@ com.cherryfi.card.CardSettlementController.complete
 **当前的卡结算流程本质上是 Mock 结算：通过内部调用 complete() 模拟银行转账成功，并同步完成本地账务处理**
 
 ## 拒付/争议创建与结案
-[//]: # (TODO)
+
+### 创建拒付/争议记录
+
+创建拒付/争议记录，金额不得超过已清算金额
 com.cherryfi.card.CardSettlementController.createDispute
+
+
+
+从国际支付平台架构角度，建议进一步把拒付拆成三个相互关联但独立的业务对象：
+1. Dispute：争议生命周期、处理商编号、举证和判定。
+2. Dispute Financial Event：银行扣款、用户追偿、平台损失、费用等资金事件。
+3. Ledger Posting：最终确认的会计分录。
+
+### 争议结案
+争议结案：LOST 时从用户可用余额追偿并补回银行存款，WON 仅关闭
 com.cherryfi.card.CardSettlementController.resolveDispute
 
 
+# 平台内部资金调拨
+
+[平台内部资金调拨](./平台内部资金调拨.md)     
+[平台资金账户的余额子账](./平台资金账户的余额子账.md)     
+[Treasury的核心定位](Treasury的核心定位.md)     
 
 # 对账
 
