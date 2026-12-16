@@ -17,29 +17,32 @@ package com.cherryfi.common.constant;
  * <p>{@link #normalSide()} 是科目的正常余额方向，与 {@code ledger_subject.normal_side} 同源：
  * 资产与费用类为借方，负债与收入类为贷方。它用于 Java 侧推导余额正负与“确认收入/费用”的分录方向；
  * 但不适用于冲正、退费等反向场景，那些场景必须由调用方显式指定借贷方向。</p>
+ *
+ * <p>{@link #description()} 是科目的中文名称，与 {@code ledger_subject.subject_name} 逐字一致，
+ * 仅用于日志、排障与文档展示，不参与任何借贷判断；一致性由 SQL 不变量校验保证。</p>
  */
 public enum SubjectCode implements CodedEnum {
 
-    BANK_DEPOSIT("1001", Scope.PLATFORM, EntryType.DEBIT),
-    CHAIN_WALLET_ASSET("1002", Scope.PLATFORM, EntryType.DEBIT),
-    PAYMENT_RECEIVABLE("1101", Scope.PLATFORM, EntryType.DEBIT),
-    CARD_SCHEME_RECEIVABLE("1102", Scope.PLATFORM, EntryType.DEBIT),
-    EXCHANGE_INVENTORY("1301", Scope.PLATFORM, EntryType.DEBIT),
-    USER_AVAILABLE_LIABILITY("2001", Scope.USER, EntryType.CREDIT),
-    MERCHANT_PAYABLE("2002", Scope.MERCHANT, EntryType.CREDIT),
-    USER_FROZEN_LIABILITY("2003", Scope.USER, EntryType.CREDIT),
-    CARD_SCHEME_PAYABLE("2004", Scope.PLATFORM, EntryType.CREDIT),
-    REFUND_PAYABLE("2101", Scope.PLATFORM, EntryType.CREDIT),
-    EXCHANGE_CLEARING_PAYABLE("2301", Scope.PLATFORM, EntryType.CREDIT),
-    EXCHANGE_REVENUE("4001", Scope.PLATFORM, EntryType.CREDIT),
-    WITHDRAWAL_FEE_REVENUE("4002", Scope.PLATFORM, EntryType.CREDIT),
-    MERCHANT_FEE_REVENUE("4003", Scope.PLATFORM, EntryType.CREDIT),
-    CARD_TRANSACTION_FEE_REVENUE("4004", Scope.PLATFORM, EntryType.CREDIT),
-    INTERCHANGE_REVENUE("4005", Scope.PLATFORM, EntryType.CREDIT),
-    CARD_FX_SPREAD_REVENUE("4006", Scope.PLATFORM, EntryType.CREDIT),
-    PAYMENT_FEE_EXPENSE("5001", Scope.PLATFORM, EntryType.DEBIT),
-    CHAIN_NETWORK_FEE("5002", Scope.PLATFORM, EntryType.DEBIT),
-    CARD_SCHEME_FEE_EXPENSE("5003", Scope.PLATFORM, EntryType.DEBIT);
+    BANK_DEPOSIT("1001", "银行存款", Scope.PLATFORM, EntryType.DEBIT),
+    CHAIN_WALLET_ASSET("1002", "链上钱包资产", Scope.PLATFORM, EntryType.DEBIT),
+    PAYMENT_RECEIVABLE("1101", "支付渠道应收", Scope.PLATFORM, EntryType.DEBIT),
+    CARD_SCHEME_RECEIVABLE("1102", "卡组织应收款", Scope.PLATFORM, EntryType.DEBIT),
+    EXCHANGE_INVENTORY("1301", "平台兑换库存", Scope.PLATFORM, EntryType.DEBIT),
+    USER_AVAILABLE_LIABILITY("2001", "用户可用资金负债", Scope.USER, EntryType.CREDIT),
+    MERCHANT_PAYABLE("2002", "商户待结算负债", Scope.MERCHANT, EntryType.CREDIT),
+    USER_FROZEN_LIABILITY("2003", "用户冻结资金负债", Scope.USER, EntryType.CREDIT),
+    CARD_SCHEME_PAYABLE("2004", "卡组织/处理商待结算负债", Scope.PLATFORM, EntryType.CREDIT),
+    REFUND_PAYABLE("2101", "退款待支付负债", Scope.PLATFORM, EntryType.CREDIT),
+    EXCHANGE_CLEARING_PAYABLE("2301", "兑换清算负债", Scope.PLATFORM, EntryType.CREDIT),
+    EXCHANGE_REVENUE("4001", "兑换收入", Scope.PLATFORM, EntryType.CREDIT),
+    WITHDRAWAL_FEE_REVENUE("4002", "提币手续费收入", Scope.PLATFORM, EntryType.CREDIT),
+    MERCHANT_FEE_REVENUE("4003", "商户收款手续费收入", Scope.PLATFORM, EntryType.CREDIT),
+    CARD_TRANSACTION_FEE_REVENUE("4004", "卡交易手续费收入", Scope.PLATFORM, EntryType.CREDIT),
+    INTERCHANGE_REVENUE("4005", "交换费收入", Scope.PLATFORM, EntryType.CREDIT),
+    CARD_FX_SPREAD_REVENUE("4006", "卡汇率差价收入", Scope.PLATFORM, EntryType.CREDIT),
+    PAYMENT_FEE_EXPENSE("5001", "支付手续费支出", Scope.PLATFORM, EntryType.DEBIT),
+    CHAIN_NETWORK_FEE("5002", "链上网络手续费", Scope.PLATFORM, EntryType.DEBIT),
+    CARD_SCHEME_FEE_EXPENSE("5003", "卡组织及处理商手续费支出", Scope.PLATFORM, EntryType.DEBIT);
 
     /** 科目持有主体口径。 */
     public enum Scope {
@@ -49,11 +52,13 @@ public enum SubjectCode implements CodedEnum {
     }
 
     private final String code;
+    private final String description;
     private final Scope scope;
     private final EntryType normalSide;
 
-    SubjectCode(String code, Scope scope, EntryType normalSide) {
+    SubjectCode(String code, String description, Scope scope, EntryType normalSide) {
         this.code = code;
+        this.description = description;
         this.scope = scope;
         this.normalSide = normalSide;
     }
@@ -61,6 +66,13 @@ public enum SubjectCode implements CodedEnum {
     @Override
     public String code() {
         return code;
+    }
+
+    /**
+     * 科目中文名称，对应 {@code ledger_subject.subject_name}，仅用于展示。
+     */
+    public String description() {
+        return description;
     }
 
     public Scope scope() {

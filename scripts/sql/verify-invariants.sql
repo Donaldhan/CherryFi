@@ -473,3 +473,31 @@ FROM (
 LEFT JOIN ledger_subject ls ON ls.subject_code = expected.subject_code
 WHERE ls.id IS NULL
    OR ls.normal_side <> expected.normal_side;
+
+-- 科目名称：ledger_subject.subject_name 必须与 SubjectCode 枚举内置中文描述逐字一致
+SELECT 'subject_name' AS check_name, COUNT(*) AS violations
+FROM (
+    SELECT '1001' AS subject_code, '银行存款' AS subject_name UNION ALL
+    SELECT '1002', '链上钱包资产' UNION ALL
+    SELECT '1101', '支付渠道应收' UNION ALL
+    SELECT '1102', '卡组织应收款' UNION ALL
+    SELECT '1301', '平台兑换库存' UNION ALL
+    SELECT '2001', '用户可用资金负债' UNION ALL
+    SELECT '2002', '商户待结算负债' UNION ALL
+    SELECT '2003', '用户冻结资金负债' UNION ALL
+    SELECT '2004', '卡组织/处理商待结算负债' UNION ALL
+    SELECT '2101', '退款待支付负债' UNION ALL
+    SELECT '2301', '兑换清算负债' UNION ALL
+    SELECT '4001', '兑换收入' UNION ALL
+    SELECT '4002', '提币手续费收入' UNION ALL
+    SELECT '4003', '商户收款手续费收入' UNION ALL
+    SELECT '4004', '卡交易手续费收入' UNION ALL
+    SELECT '4005', '交换费收入' UNION ALL
+    SELECT '4006', '卡汇率差价收入' UNION ALL
+    SELECT '5001', '支付手续费支出' UNION ALL
+    SELECT '5002', '链上网络手续费' UNION ALL
+    SELECT '5003', '卡组织及处理商手续费支出'
+) expected
+LEFT JOIN ledger_subject ls ON ls.subject_code = expected.subject_code
+WHERE ls.id IS NULL
+   OR ls.subject_name <> expected.subject_name;

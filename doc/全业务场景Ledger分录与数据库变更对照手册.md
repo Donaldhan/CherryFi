@@ -2110,6 +2110,8 @@ CherryFi 的 Reconciliation 支持以下检查类型：
 | MERCHANT_PAYABLE | 商户应付与扫码支付净额            |
 | CARD_SETTLEMENT  | 清算费用、批次净额与结算分录         |
 
+表中「检查内容」与 `ReconciliationTaskType.description()` 逐项一致；下文出现的科目中文名与 `SubjectCode.description()`、`ledger_subject.subject_name` 同源，三者由 SQL 不变量 `subject_name` 校验保持逐字一致。
+
 核心 SQL 校验思路：
 
 ### 用户余额与 Ledger 用户负债
