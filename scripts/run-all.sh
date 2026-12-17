@@ -15,7 +15,7 @@ HEALTH_URL="${HEALTH_URL:-http://localhost:${APP_PORT}/actuator/health}"
 BASE="${BASE:-http://localhost:${APP_PORT}/api/v1}"
 MYSQL_URL="${MYSQL_URL:-jdbc:mysql://localhost:3306/cherryfi?useUnicode=true&characterEncoding=utf8&serverTimezone=UTC&allowPublicKeyRetrieval=true&useSSL=false}"
 MYSQL_USER="${MYSQL_USER:-root}"
-MYSQL_PASSWORD="${MYSQL_PASSWORD:-root}"
+MYSQL_PASSWORD="${MYSQL_PASSWORD:-123456}"
 MYSQL_BIN="${MYSQL_BIN:-mysql}"           # 本机客户端，可指向 homebrew mysql@5.7
 # 本机 MySQL 场景从 MYSQL_URL 解析 host/port（无端口时回落 3306）
 MYSQL_HOST="${MYSQL_HOST:-$(printf '%s' "$MYSQL_URL" | sed -E 's#^jdbc:mysql://([^:/?]+).*#\1#')}"
